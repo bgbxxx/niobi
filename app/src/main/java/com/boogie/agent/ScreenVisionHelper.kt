@@ -81,12 +81,15 @@ object ScreenVisionHelper {
             }
             rawScaled = Bitmap.createScaledBitmap(workBmp, targetW, targetH, true)
             if (rawScaled !== workBmp) workBmp.recycle()
-            scaled = if (rawScaled.isMutable) {
+            val sc = if (rawScaled.isMutable) {
                 rawScaled
             } else {
-                rawScaled.copy(Bitmap.Config.ARGB_8888, true).also { rawScaled.recycle() }
+                val copied = rawScaled.copy(Bitmap.Config.ARGB_8888, true)
+                rawScaled.recycle()
+                copied ?: throw IllegalStateException("Bitmap.copy returned null")
             }
-            samples = sampleVisualGrid(scaled, srcL, srcT, srcW, srcH)
+            scaled = sc
+            samples = sampleVisualGrid(sc, srcL, srcT, srcW, srcH)
         } catch (t: Throwable) {
             if (scaled != null && !scaled.isRecycled) scaled.recycle()
             if (rawScaled != null && !rawScaled.isRecycled) rawScaled.recycle()
