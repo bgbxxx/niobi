@@ -1565,10 +1565,20 @@ class DevToolsActivity : AppCompatActivity() {
                 Toast.makeText(this@DevToolsActivity, "Сохранено в Загрузки: $fileName", Toast.LENGTH_LONG).show()
                 if (shareAfter && uri != null) {
                     try {
+                        val resolvedMime = try {
+                            contentResolver.getType(uri)?.takeIf { it.isNotBlank() }
+                        } catch (_: Exception) {
+                            null
+                        } ?: when {
+                            fileName.endsWith(".zip", ignoreCase = true) -> "application/zip"
+                            fileName.endsWith(".json", ignoreCase = true) -> "application/json"
+                            else -> "text/plain"
+                        }
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
+                            type = resolvedMime
                             putExtra(Intent.EXTRA_STREAM, uri)
                             putExtra(Intent.EXTRA_SUBJECT, fileName)
+                            clipData = ClipData.newUri(contentResolver, fileName, uri)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                         startActivity(Intent.createChooser(shareIntent, "Отправить Debug-отчёт"))

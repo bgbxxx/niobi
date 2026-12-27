@@ -33,6 +33,15 @@ object MultiProviderAdapter {
     private const val VISION_DISABLED_COOLDOWN_MS = 1_800_000L
 
     private val noTemperatureModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val topLevelSystemModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun isTopLevelSystemError(lowErrBody: String): Boolean {
+        return lowErrBody.contains("system") && (
+            lowErrBody.contains("top-level") ||
+                lowErrBody.contains("top level") ||
+                (lowErrBody.contains("messages.0") && lowErrBody.contains("parameter"))
+            )
+    }
 
     private val chatClient = OkHttpClient.Builder()
         .connectTimeout(7, TimeUnit.SECONDS)
@@ -295,11 +304,14 @@ object MultiProviderAdapter {
                     continue
                 }
 
+                val topSysKey = "$provScope|${model.lowercase()}"
+                var useTopLevelSystem = topSysKey in topLevelSystemModels
                 var retriedTemp = false
+                var retriedTopLevelSystem = false
                 do {
-                var shouldRetryTemp = false
+                var shouldRetryPayload = false
                 val payload = when (provider.protocol) {
-                    ApiProtocol.OPENAI -> buildOpenAiChatPayload(model, systemPrompt, recentHistory, userPrompt, attachments, canVision && (visionDisabledKeys["$provScope|$apiKey"] ?: 0L) <= System.currentTimeMillis())
+                    ApiProtocol.OPENAI -> buildOpenAiChatPayload(model, systemPrompt, recentHistory, userPrompt, attachments, canVision && (visionDisabledKeys["$provScope|$apiKey"] ?: 0L) <= System.currentTimeMillis(), useTopLevelSystem = useTopLevelSystem)
                     ApiProtocol.ANTHROPIC -> buildAnthropicChatPayload(model, systemPrompt, recentHistory, userPrompt, attachments)
                     ApiProtocol.GEMINI -> return@withContext ProviderStreamResult(error = "Неверный протокол")
                 }
@@ -354,10 +366,18 @@ object MultiProviderAdapter {
                                 geoBlocked = true
                                 return@use
                             }
+                            if (code == 400 && provider.protocol == ApiProtocol.OPENAI && !retriedTopLevelSystem && !useTopLevelSystem && isTopLevelSystemError(low)) {
+                                topLevelSystemModels.add(topSysKey)
+                                useTopLevelSystem = true
+                                retriedTopLevelSystem = true
+                                shouldRetryPayload = true
+                                log("[CHAT-API] $provLabel/$model требует top-level system — повторяю запрос")
+                                return@use
+                            }
                             if (code == 400 && !retriedTemp && low.contains("temperature")) {
                                 noTemperatureModels.add(model.lowercase())
                                 retriedTemp = true
-                                shouldRetryTemp = true
+                                shouldRetryPayload = true
                                 log("[CHAT-API] $provLabel/$model не поддерживает temperature — повторяю без него")
                                 return@use
                             }
@@ -558,7 +578,7 @@ object MultiProviderAdapter {
                 } finally {
                     cancelHandle?.dispose()
                 }
-                if (!shouldRetryTemp) break
+                if (!shouldRetryPayload) break
                 } while (true)
 
                 if (geoBlocked || noVisionKeyErrors > 0 || deadKeyErrors > 0 || consecutiveGatewayErrors > 0 || modelBlocked || overloadErrors >= 1 || rateLimitErrors >= 1 || concurrent429Keys >= 1) {
@@ -687,15 +707,18 @@ object MultiProviderAdapter {
                     continue
                 }
 
+                val topSysKey = "$provScope|${model.lowercase()}"
+                var useTopLevelSystem = topSysKey in topLevelSystemModels
                 var useTemp = model.lowercase() !in noTemperatureModels
                 var retriedWithoutTemp = false
+                var retriedTopLevelSystem = false
                 var retriedWithoutJsonMode = false
                 var retriedWithoutVision = false
                 var effectiveVision = canVision && (visionDisabledKeys["$provScope|$apiKey"] ?: 0L) <= System.currentTimeMillis()
                 do {
                     val payload = when (provider.protocol) {
                         ApiProtocol.OPENAI -> buildOpenAiAgentPayload(
-                            provider, model, systemPrompt, userMessage, screenshotBase64, refMedia, effectiveVision, useJsonMode, useTemp
+                            provider, model, systemPrompt, userMessage, screenshotBase64, refMedia, effectiveVision, useJsonMode, useTemp, useTopLevelSystem = useTopLevelSystem
                         )
                         ApiProtocol.ANTHROPIC -> buildAnthropicAgentPayload(
                             model, systemPrompt, userMessage, screenshotBase64, refMedia, useTemp
@@ -752,6 +775,14 @@ object MultiProviderAdapter {
                                 AgentState.addDetailedOnly("[API] $provLabel HTTP 403 (геоблок/VPN) — пропускаю провайдер")
                                 lastError = Exception("Доступ к ${provider.displayName} заблокирован (HTTP 403)")
                                 geoBlocked = true
+                                return@use
+                            }
+                            if (resp.code == 400 && provider.protocol == ApiProtocol.OPENAI && !retriedTopLevelSystem && !useTopLevelSystem && isTopLevelSystemError(low)) {
+                                topLevelSystemModels.add(topSysKey)
+                                useTopLevelSystem = true
+                                retriedTopLevelSystem = true
+                                shouldRetryJson = true
+                                AgentState.addDetailedOnly("[API] $provLabel/$model требует top-level system — повторяю запрос")
                                 return@use
                             }
                             if (resp.code == 400 && useTemp && !retriedWithoutTemp && low.contains("temperature")) {
@@ -1000,10 +1031,13 @@ object MultiProviderAdapter {
         recentHistory: List<ChatMessage>,
         userPrompt: String,
         attachments: List<ChatAttachment>,
-        canVision: Boolean
+        canVision: Boolean,
+        useTopLevelSystem: Boolean = false
     ): String {
         val rawMsgs = mutableListOf<JSONObject>()
-        rawMsgs.add(JSONObject().put("role", "system").put("content", systemPrompt))
+        if (!useTopLevelSystem) {
+            rawMsgs.add(JSONObject().put("role", "system").put("content", systemPrompt))
+        }
 
         val inlineCutoff = (recentHistory.size - 4).coerceAtLeast(0)
         for ((idx, m) in recentHistory.withIndex()) {
@@ -1028,6 +1062,7 @@ object MultiProviderAdapter {
         val isReasoning = low.contains("reasoner") || low.startsWith("o1") || low.startsWith("o3") || low.startsWith("o4") || low.startsWith("gpt-5") || low.startsWith("gpt-6") || low.contains("thinking") || low.contains("hydrogen") || low.contains("-r1") || low.contains("glm-5")
         return JSONObject().apply {
             put("model", model)
+            if (useTopLevelSystem && systemPrompt.isNotBlank()) put("system", systemPrompt)
             put("messages", messages)
             put("stream", true)
             if (!isReasoning) {
@@ -1190,10 +1225,13 @@ object MultiProviderAdapter {
         refMedia: List<Pair<String, String>>,
         canVision: Boolean,
         useJsonMode: Boolean,
-        includeTemperature: Boolean = true
+        includeTemperature: Boolean = true,
+        useTopLevelSystem: Boolean = false
     ): String {
         val messages = JSONArray()
-        messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
+        if (!useTopLevelSystem) {
+            messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
+        }
 
         val hasAnyImg = canVision && (screenshotBase64 != null || refMedia.any { it.first.startsWith("image/") })
         if (hasAnyImg) {
@@ -1232,6 +1270,7 @@ object MultiProviderAdapter {
         val isReasoning = low.contains("reasoner") || low.startsWith("o1") || low.startsWith("o3") || low.startsWith("o4") || low.startsWith("gpt-5") || low.startsWith("gpt-6") || low.contains("thinking") || low.contains("hydrogen") || low.contains("-r1") || low.contains("glm-5")
         return JSONObject().apply {
             put("model", model)
+            if (useTopLevelSystem && systemPrompt.isNotBlank()) put("system", systemPrompt)
             put("messages", messages)
             if (isReasoning && provider == AiProvider.OPENAI) {
                 put("max_completion_tokens", 2400)

@@ -145,6 +145,10 @@ object AssistBackgroundManager {
         unreadCompletedAtMs = 0L
         pendingCometErrorResult = null
         streamWatchJob?.cancel()
+        mainHandler.post {
+            previewFinishRunnable?.let { mainHandler.removeCallbacks(it) }
+            previewFinishRunnable = null
+        }
 
         NiobiEventBus.emit(NiobiLogTag.UI, "Помощник свернут в фон — жду ответ")
         if (cometOn) {

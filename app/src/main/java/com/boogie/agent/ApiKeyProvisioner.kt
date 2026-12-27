@@ -281,21 +281,26 @@ class ApiKeyProvisioner(
                     }
                     val shot = captureScreenshot()
                     val aiAct = askAiStep(uiArr.toString(), shot)
-                    if (aiAct != null && AgentState.status.value != Status.PAUSED) {
+                    if (!currentCoroutineContext().isActive || !AgentState.isKeyProvisioningActive) return
+                    val curPkgAfterAi = getActiveRoot()?.packageName?.toString().orEmpty()
+                    if (!isBrowserPackage(curPkgAfterAi)) continue
+                    if (aiAct != null && AgentState.status.value == Status.PROVISIONING_KEY) {
                         when (aiAct.action) {
                             "click" -> {
                                 val target = compactNodes.getOrNull(aiAct.nodeIndex)
                                 val msg = aiAct.reason.ifBlank { "Выполняю шаг в AI Studio..." }
                                 AgentState.setStatus(Status.PROVISIONING_KEY, msg)
                                 if (target != null) {
-                                    clickNode(target.node)
+                                    val clicked = clickNode(target.node)
                                     val lowT = target.combinedLower
-                                    if (lowT.contains("copy") || lowT.contains("копир")) {
+                                    if (clicked && (lowT.contains("copy") || lowT.contains("копир"))) {
                                         delay(550L)
-                                        returnToKeysScreen(null, true)
+                                        if (currentCoroutineContext().isActive && AgentState.isKeyProvisioningActive) {
+                                            returnToKeysScreen(null, true)
+                                        }
                                         return
                                     }
-                                    if (lowT.contains("create") || lowT.contains("создат")) {
+                                    if (clicked && (lowT.contains("create") || lowT.contains("создат"))) {
                                         clickedCreateAt = System.currentTimeMillis()
                                     }
                                 } else if (aiAct.x > 0 && aiAct.y > 0) {

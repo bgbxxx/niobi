@@ -117,6 +117,7 @@ class NiobiVoiceInteractionSession(ctx: Context) : VoiceInteractionSession(ctx) 
     private var autoFinishRunnable: Runnable? = null
     private var gotScreenshot = false
     private var gotAssist = false
+    private var isSessionFinished = false
     private val wsRegex = Regex("\\s+")
 
     companion object {
@@ -154,6 +155,7 @@ class NiobiVoiceInteractionSession(ctx: Context) : VoiceInteractionSession(ctx) 
         super.onShow(args, showFlags)
         gotScreenshot = false
         gotAssist = false
+        isSessionFinished = false
         AssistScreenshotHolder.clear()
         AssistContextHolder.clear()
         val intent = Intent(context, AssistOverlayActivity::class.java).apply {
@@ -174,7 +176,12 @@ class NiobiVoiceInteractionSession(ctx: Context) : VoiceInteractionSession(ctx) 
 
     private fun scheduleFinish(delayMs: Long) {
         autoFinishRunnable?.let { mainHandler.removeCallbacks(it) }
-        val r = Runnable { try { finish() } catch (_: Exception) {} }
+        if (isSessionFinished) return
+        val r = Runnable {
+            if (isSessionFinished) return@Runnable
+            isSessionFinished = true
+            try { finish() } catch (_: Exception) {}
+        }
         autoFinishRunnable = r
         mainHandler.postDelayed(r, delayMs)
     }
@@ -220,8 +227,13 @@ class NiobiVoiceInteractionSession(ctx: Context) : VoiceInteractionSession(ctx) 
                 }
             }
 
+            val visitedNodes = java.util.Collections.newSetFromMap(
+                java.util.IdentityHashMap<AssistStructure.ViewNode, Boolean>()
+            )
+
             fun walk(node: AssistStructure.ViewNode?) {
                 if (node == null || visited >= MAX_VISITED_NODES || rawItems.size >= MAX_COLLECTED_RAW) return
+                if (!visitedNodes.add(node)) return
                 // Отсекаем скрытые поддеревья (GONE / INVISIBLE / прозрачные)
                 if (node.visibility != View.VISIBLE || node.alpha < 0.05f) return
                 visited++
@@ -323,11 +335,13 @@ class NiobiVoiceInteractionSession(ctx: Context) : VoiceInteractionSession(ctx) 
     }
 
     override fun onHide() {
+        isSessionFinished = true
         autoFinishRunnable?.let { mainHandler.removeCallbacks(it) }
         super.onHide()
     }
 
     override fun onDestroy() {
+        isSessionFinished = true
         autoFinishRunnable?.let { mainHandler.removeCallbacks(it) }
         super.onDestroy()
     }

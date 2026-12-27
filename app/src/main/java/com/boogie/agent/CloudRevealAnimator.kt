@@ -471,5 +471,10 @@ class CloudRevealController(
         wasCanceled = true
         job?.cancel()
         job = null
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            bodyTv.setShadowLayer(0f, 0f, 0f, 0)
+        } else {
+            bodyTv.post { bodyTv.setShadowLayer(0f, 0f, 0f, 0) }
+        }
     }
 }

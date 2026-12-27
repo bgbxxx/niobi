@@ -279,7 +279,13 @@ class OnboardingActivity : AppCompatActivity() {
             }
         })
 
-        showPage(0, forward = true, animate = false)
+        val initialPage = savedInstanceState?.getInt("state_current_page", 0)?.coerceIn(0, totalPages - 1) ?: 0
+        showPage(initialPage, forward = true, animate = false)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("state_current_page", currentPage)
     }
 
     override fun onResume() {

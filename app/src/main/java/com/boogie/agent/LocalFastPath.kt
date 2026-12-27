@@ -55,27 +55,29 @@ object LocalFastPath {
 
         // 1. Будильник: "поставь будильник на 7:30", "буд в 8 утра", "разбуди в 14 20"
         if (lower.contains("будильник") || lower.startsWith("буд ") || lower.contains("разбуди")) {
-            val timeRegex = Regex("""(?:на|в)?\s*(\d{1,2})[:.\-\s](\d{2})""")
-            val hourOnlyRegex = Regex("""(?:на|в)\s*(\d{1,2})(?:\s*(утра|дня|вечера|ночи))?""")
+            val timeRegex = Regex("""(?:на|в)?\s*(?<!\d)(\d{1,2})[:.\-\s](\d{2})(?!\d)(?:\s*(утра|дня|вечера|ночи))?""")
+            val hourOnlyRegex = Regex("""(?:на|в)\s*(?<!\d)(\d{1,2})(?!\d|[:.\-\s]+\d)(?:\s*(утра|дня|вечера|ночи))?""")
 
             var hour = -1
             var minute = 0
+            var partOfDay = ""
 
             val mFull = timeRegex.find(lower)
             if (mFull != null) {
                 hour = mFull.groupValues[1].toIntOrNull() ?: -1
                 minute = mFull.groupValues[2].toIntOrNull() ?: 0
+                partOfDay = mFull.groupValues[3]
             } else {
                 val mHour = hourOnlyRegex.find(lower)
                 if (mHour != null) {
                     hour = mHour.groupValues[1].toIntOrNull() ?: -1
-                    val partOfDay = mHour.groupValues[2]
-                    if ((partOfDay == "дня" || partOfDay == "вечера") && hour in 1..11) {
-                        hour += 12
-                    } else if (partOfDay == "ночи" && hour == 12) {
-                        hour = 0
-                    }
+                    partOfDay = mHour.groupValues[2]
                 }
+            }
+            if ((partOfDay == "дня" || partOfDay == "вечера") && hour in 1..11) {
+                hour += 12
+            } else if (partOfDay == "ночи" && hour == 12) {
+                hour = 0
             }
 
             if (hour in 0..23 && minute in 0..59) {

@@ -21,6 +21,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
@@ -204,9 +205,11 @@ class EasterEggActivity : AppCompatActivity() {
         val rw = resources.displayMetrics.widthPixels
         val rh = resources.displayMetrics.heightPixels
         slideshowJob = lifecycleScope.launch {
+            val myJob = currentCoroutineContext()[Job]
             val frames = withContext(Dispatchers.IO) { EasterEggVault.loadShuffledFrames(this@EasterEggActivity, steps, rw, rh) }
             if (frames.isEmpty()) return@launch
             try {
+                if (!isActive) return@launch
                 iv.visibility = View.VISIBLE
                 for (bmp in frames) {
                     if (!isActive) break
@@ -214,8 +217,10 @@ class EasterEggActivity : AppCompatActivity() {
                     delay(Random.nextLong(50L, 201L))
                 }
             } finally {
-                iv.setImageDrawable(null)
-                iv.visibility = View.GONE
+                if (slideshowJob === myJob) {
+                    iv.setImageDrawable(null)
+                    iv.visibility = View.GONE
+                }
                 frames.forEach { if (!it.isRecycled) it.recycle() }
             }
         }

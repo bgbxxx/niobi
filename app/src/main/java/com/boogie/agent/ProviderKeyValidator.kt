@@ -78,7 +78,9 @@ object ProviderKeyValidator {
                 val low = body.lowercase()
                 when {
                     resp.isSuccessful -> {
-                        if (provider == AiProvider.MISTRAL) {
+                        if (low.contains("<html") || low.contains("<!doctype html")) {
+                            KeyValidationResult(clean, KeyCheckStatus.INVALID, "${provider.shortName}: HTML вместо JSON")
+                        } else if (provider == AiProvider.MISTRAL) {
                             val probeModel = try {
                                 val arr = JSONObject(body).optJSONArray("data")
                                 var picked = "mistral-small-latest"
@@ -180,7 +182,13 @@ object ProviderKeyValidator {
                 val body = resp.body?.string().orEmpty()
                 val low = body.lowercase()
                 when {
-                    resp.isSuccessful -> KeyValidationResult(clean, KeyCheckStatus.VALID, "${provider.shortName} OK ($model)")
+                    resp.isSuccessful -> {
+                        if (low.contains("<html") || low.contains("<!doctype html")) {
+                            KeyValidationResult(clean, KeyCheckStatus.INVALID, "${provider.shortName}: HTML вместо JSON")
+                        } else {
+                            KeyValidationResult(clean, KeyCheckStatus.VALID, "${provider.shortName} OK${if (model.isNotEmpty()) " ($model)" else ""}")
+                        }
+                    }
                     code == 429 -> KeyValidationResult(clean, KeyCheckStatus.RATE_LIMITED, "${provider.shortName} живой, временный лимит (429)")
                     code == 402 -> {
                         val msg = extractErrMsg(body)
@@ -231,6 +239,8 @@ object ProviderKeyValidator {
                     picked ?: AiProvider.NVIDIA.defaultModel
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             AiProvider.NVIDIA.defaultModel
         }
@@ -299,6 +309,9 @@ object ProviderKeyValidator {
                 val low = body.lowercase()
                 when {
                     resp.isSuccessful -> {
+                        if (low.contains("<html") || low.contains("<!doctype html")) {
+                            KeyValidationResult(clean, KeyCheckStatus.INVALID, "${endpoint.name}: HTML вместо JSON")
+                        } else {
                         clearProviderBlock(AiProvider.CUSTOM, base, clean)
                         val cnt = try {
                             JSONObject(body).optJSONArray("data")?.length() ?: 0
@@ -308,6 +321,7 @@ object ProviderKeyValidator {
                             KeyCheckStatus.VALID,
                             if (cnt > 0) "${endpoint.name} OK • моделей: $cnt" else "${endpoint.name} HTTP 200 OK"
                         )
+                        }
                     }
                     code == 429 -> {
                         clearProviderBlock(AiProvider.CUSTOM, base, clean)

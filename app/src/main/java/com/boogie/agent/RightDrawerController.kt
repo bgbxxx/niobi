@@ -571,34 +571,32 @@ class RightDrawerController(
     }
 
     private fun startLiveLoops() {
-        if (busCollectorJob?.isActive != true) {
-            busCollectorJob = activity.lifecycleScope.launch {
-                NiobiEventBus.revision.collect { rev ->
-                    if (!isOpen) return@collect
-                    updateLiveStatusBadge()
-                    if (currentTab == Tab.LOGS && !logsPaused && rev != lastRenderedLogRev) {
-                        delay(150L)
-                        if (isOpen && currentTab == Tab.LOGS && !logsPaused) {
-                            renderLogs(forceScroll = true)
-                        }
-                    } else if (currentTab == Tab.CONTEXT) {
-                        delay(220L)
-                        if (isOpen && currentTab == Tab.CONTEXT) {
-                            renderContextTab()
-                        }
+        busCollectorJob?.cancel()
+        busCollectorJob = activity.lifecycleScope.launch {
+            NiobiEventBus.revision.collect { rev ->
+                if (!isOpen) return@collect
+                updateLiveStatusBadge()
+                if (currentTab == Tab.LOGS && !logsPaused && rev != lastRenderedLogRev) {
+                    delay(150L)
+                    if (isOpen && currentTab == Tab.LOGS && !logsPaused) {
+                        renderLogs(forceScroll = true)
+                    }
+                } else if (currentTab == Tab.CONTEXT) {
+                    delay(220L)
+                    if (isOpen && currentTab == Tab.CONTEXT) {
+                        renderContextTab()
                     }
                 }
             }
         }
-        if (tickerJob?.isActive != true) {
-            tickerJob = activity.lifecycleScope.launch {
-                while (isActive && isOpen) {
-                    delay(1000L)
-                    if (!isOpen) break
-                    updateLiveStatusBadge()
-                    if (currentTab == Tab.CONTROLS) {
-                        renderCooldowns()
-                    }
+        tickerJob?.cancel()
+        tickerJob = activity.lifecycleScope.launch {
+            while (isActive && isOpen) {
+                delay(1000L)
+                if (!isOpen) break
+                updateLiveStatusBadge()
+                if (currentTab == Tab.CONTROLS) {
+                    renderCooldowns()
                 }
             }
         }
