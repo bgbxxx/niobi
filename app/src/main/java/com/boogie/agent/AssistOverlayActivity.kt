@@ -32,6 +32,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.*
 
@@ -55,8 +57,19 @@ class AssistOverlayActivity : AppCompatActivity() {
     private lateinit var attachScroll: HorizontalScrollView
     private lateinit var attachRow: LinearLayout
     private lateinit var modeSwitchGroup: Md3eConnectedGroup
-    private lateinit var newChatChipTv: TextView
-    private lateinit var openInChatChipTv: TextView
+    private lateinit var chatsChipBtn: LinearLayout
+    private lateinit var chatsChipIconIv: ImageView
+    private lateinit var chatsChipLabelTv: TextView
+    private lateinit var chatsChipChevronTv: TextView
+    private lateinit var newChatIconBtn: FrameLayout
+    private lateinit var openInChatIconBtn: Md3eCircleIconButton
+    private lateinit var sessionPickerCard: LinearLayout
+    private lateinit var sessionPickerCountTv: TextView
+    private lateinit var sessionPickerSearchWrap: LinearLayout
+    private lateinit var sessionPickerSearchEt: EditText
+    private lateinit var sessionPickerSearchClearTv: TextView
+    private lateinit var sessionPickerScroll: ScrollView
+    private lateinit var sessionPickerList: LinearLayout
     private lateinit var topChipRow: LinearLayout
     private lateinit var dockView: LinearLayout
     private lateinit var lassoBtn: FrameLayout
@@ -79,10 +92,17 @@ class AssistOverlayActivity : AppCompatActivity() {
     private var lastFeedAutoScrollY = 0
     private var currentImeLiftPx = 0
     private var feedMaxHeightPx = 0
+    private var sessionPickerMaxHeightPx = 0
+    private var isSessionPickerOpen = false
+    private var sessionPickerQuery = ""
+    private val pickerDotAnimators = mutableListOf<android.animation.ObjectAnimator>()
+    private val pickerTimeFmt = SimpleDateFormat("dd MMM, HH:mm", Locale("ru"))
+    private val pickerWsRegex = Regex("\\s+")
 
     private var activeChatJob: Job? = null
     private var activeReveal: CloudRevealController? = null
     private var overlaySessionId: String? = null
+    private var overlaySessionTitle: String = ""
     private var handedOffToMain: Boolean = false
     private var minimizedToBackground: Boolean = false
     private var isOverlayStreaming: Boolean = false
@@ -120,6 +140,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         prefs = PrefsManager(this)
         pal = DynamicTheme.getPalette(this)
         feedMaxHeightPx = (resources.displayMetrics.heightPixels * 0.56f).toInt()
+        sessionPickerMaxHeightPx = (resources.displayMetrics.heightPixels * 0.42f).toInt()
 
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -154,10 +175,12 @@ class AssistOverlayActivity : AppCompatActivity() {
         setIntent(intent)
         val pendingSid = AssistBackgroundManager.getPendingSessionId()
         if (!pendingSid.isNullOrBlank()) {
+            closeSessionPicker(animate = false)
             if (overlaySessionId != pendingSid || feedList.childCount == 0) {
                 restorePendingOverlaySession(pendingSid)
             } else {
                 AssistBackgroundManager.onOverlayOpened(pendingSid)
+                updateChatsChipUi(animateActions = false)
             }
             isDismissing = false
             minimizedToBackground = false
@@ -183,17 +206,18 @@ class AssistOverlayActivity : AppCompatActivity() {
         handedOffToMain = false
         minimizedToBackground = false
         overlaySessionId = null
+        overlaySessionTitle = ""
         ChatNotificationManager.clearActiveAssistSession()
         isDismissing = false
         hasEntered = false
+        closeSessionPicker(animate = false)
         if (isLassoActive) setLassoMode(false)
         pendingAttachments.clear()
         refreshAttachmentsUi()
         inputEt.setText("")
         feedList.removeAllViews()
         feedScroll.visibility = View.GONE
-        newChatChipTv.visibility = View.GONE
-        openInChatChipTv.visibility = View.GONE
+        updateChatsChipUi(animateActions = false)
         updateSendState()
         playEnterAnimation()
     }
@@ -213,8 +237,14 @@ class AssistOverlayActivity : AppCompatActivity() {
         handedOffToMain = false
         minimizedToBackground = false
         overlaySessionId = sessionId
+        overlaySessionTitle = sess.title.trim()
         prefs.lastSessionId = sessionId
         ChatNotificationManager.setActiveAssistSession(this, sessionId)
+        if (isAgentMode) {
+            isAgentMode = false
+            updateModeChip()
+        }
+        closeSessionPicker(animate = false)
         feedList.removeAllViews()
         showFeed()
 
@@ -354,6 +384,14 @@ class AssistOverlayActivity : AppCompatActivity() {
             feedMaxHeightPx = next
             feedScroll.requestLayout()
         }
+        val pickerCap = (screenH * 0.44f).toInt()
+        val nextPicker = (avail - dp(84)).coerceIn(dp(120), pickerCap)
+        if (abs(nextPicker - sessionPickerMaxHeightPx) >= dp(4)) {
+            sessionPickerMaxHeightPx = nextPicker
+            if (::sessionPickerScroll.isInitialized) {
+                sessionPickerScroll.requestLayout()
+            }
+        }
     }
 
     private fun buildUi() {
@@ -363,7 +401,11 @@ class AssistOverlayActivity : AppCompatActivity() {
             setBackgroundColor(Color.argb(42, 0, 0, 0))
             alpha = 0f
             setOnClickListener {
-                if (isLassoActive) setLassoMode(false) else dismissSmoothly()
+                when {
+                    isLassoActive -> setLassoMode(false)
+                    isSessionPickerOpen -> closeSessionPicker(animate = true)
+                    else -> dismissSmoothly()
+                }
             }
         }
         rootFrame.addView(scrimView, FrameLayout.LayoutParams(
@@ -499,9 +541,14 @@ class AssistOverlayActivity : AppCompatActivity() {
         }
         bottomColumn.addView(feedScroll)
 
+        sessionPickerCard = buildSessionPickerCard()
+        bottomColumn.addView(sessionPickerCard)
+
         topChipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6) }
@@ -517,50 +564,100 @@ class AssistOverlayActivity : AppCompatActivity() {
             )
             onItemSelected = { id, _ ->
                 isAgentMode = (id == "agent")
+                if (isAgentMode && isSessionPickerOpen) {
+                    closeSessionPicker(animate = true)
+                }
                 updateModeChip()
             }
         }
         val chipSpacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
-        newChatChipTv = TextView(this).apply {
-            text = "+ Новый"
+
+        chatsChipIconIv = ImageView(this).apply {
+            setImageResource(R.drawable.ic_chat)
+            setColorFilter(pal.onSurfaceVariant)
+            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(5) }
+        }
+        chatsChipLabelTv = TextView(this).apply {
+            text = "Чаты"
             textSize = 11.5f
+            isSingleLine = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(pal.onSurface)
-            setPadding(dp(11), dp(5), dp(11), dp(5))
+        }
+        chatsChipChevronTv = TextView(this).apply {
+            text = "▾"
+            textSize = 11.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onSurfaceVariant)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(4) }
+        }
+        chatsChipBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(0), dp(10), dp(0))
+            minimumHeight = dp(32)
             elevation = dp(4).toFloat()
             background = GradientDrawable().apply {
                 setColor(Color.argb(242, Color.red(pal.surfaceContainerHigh), Color.green(pal.surfaceContainerHigh), Color.blue(pal.surfaceContainerHigh)))
                 cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), pal.outlineVariant)
             }
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6) }
-            visibility = View.GONE
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)
+            )
+            contentDescription = "Переключить чат"
+            addView(chatsChipIconIv)
+            addView(chatsChipLabelTv)
+            addView(chatsChipChevronTv)
             Md3eStyle.applySpringPress(this, 0.95f)
-            setOnClickListener {
-                resetForNewChat(cancelStream = false)
-            }
+            setOnClickListener { toggleSessionPicker() }
         }
-        openInChatChipTv = TextView(this).apply {
-            text = "В чат ↗"
-            textSize = 11.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(pal.onSecondaryContainer)
-            setPadding(dp(11), dp(5), dp(11), dp(5))
-            elevation = dp(4).toFloat()
+
+        newChatIconBtn = FrameLayout(this).apply {
             background = GradientDrawable().apply {
-                setColor(Color.argb(244, Color.red(pal.secondaryContainer), Color.green(pal.secondaryContainer), Color.blue(pal.secondaryContainer)))
-                cornerRadius = dp(16).toFloat()
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(242, Color.red(pal.surfaceContainerHigh), Color.green(pal.surfaceContainerHigh), Color.blue(pal.surfaceContainerHigh)))
+                setStroke(dp(1), pal.outlineVariant)
             }
+            elevation = dp(4).toFloat()
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginStart = dp(6) }
             visibility = View.GONE
-            Md3eStyle.applySpringPress(this, 0.95f)
-            setOnClickListener { openCurrentSessionInMain() }
+            contentDescription = "Новый чат"
+            addView(ImageView(this@AssistOverlayActivity).apply {
+                setImageResource(R.drawable.ic_add)
+                setColorFilter(pal.onSurface)
+                layoutParams = FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER)
+            })
+            Md3eStyle.applySpringPress(this, 0.92f)
+            setOnClickListener { resetForNewChat(cancelStream = false) }
         }
+
+        openInChatIconBtn = Md3eCircleIconButton(
+            this,
+            pal,
+            Md3eIcon.ARROW_UP_RIGHT,
+            sizeDp = 32,
+            bgColor = Color.argb(244, Color.red(pal.secondaryContainer), Color.green(pal.secondaryContainer), Color.blue(pal.secondaryContainer)),
+            iconColor = pal.onSecondaryContainer
+        ).apply {
+            elevation = dp(4).toFloat()
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginStart = dp(6) }
+            visibility = View.GONE
+            contentDescription = "Открыть в чате"
+            onButtonClick = { openCurrentSessionInMain() }
+        }
+
         topChipRow.addView(modeSwitchGroup)
         topChipRow.addView(chipSpacer)
-        topChipRow.addView(newChatChipTv)
-        topChipRow.addView(openInChatChipTv)
+        topChipRow.addView(chatsChipBtn)
+        topChipRow.addView(newChatIconBtn)
+        topChipRow.addView(openInChatIconBtn)
         bottomColumn.addView(topChipRow)
+        updateChatsChipUi(animateActions = false)
 
         attachScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -612,6 +709,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                 layoutParams = FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER)
             })
             setOnClickListener {
+                closeSessionPicker(animate = false)
                 setLassoMode(false)
                 try { pickMediaLauncher.launch("*/*") } catch (_: Exception) {
                     Toast.makeText(this@AssistOverlayActivity, "Не удалось открыть выбор файлов", Toast.LENGTH_SHORT).show()
@@ -677,19 +775,448 @@ class AssistOverlayActivity : AppCompatActivity() {
         updateSendState()
     }
 
+    private fun buildSessionPickerCard(): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            elevation = dp(10).toFloat()
+            background = GradientDrawable().apply {
+                setColor(Color.argb(248, Color.red(pal.surfaceContainer), Color.green(pal.surfaceContainer), Color.blue(pal.surfaceContainer)))
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(1), pal.outlineVariant)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(0), dp(0), dp(8))
+        }
+        headerRow.addView(TextView(this).apply {
+            text = "Чаты"
+            textSize = 14.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onSurface)
+        })
+        sessionPickerCountTv = TextView(this).apply {
+            text = "0"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onSecondaryContainer)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = GradientDrawable().apply {
+                setColor(pal.surfaceContainerHigh)
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(7) }
+        }
+        headerRow.addView(sessionPickerCountTv)
+        headerRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        headerRow.addView(FrameLayout(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(pal.surfaceContainerHigh) }
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            contentDescription = "Закрыть список чатов"
+            addView(ImageView(this@AssistOverlayActivity).apply {
+                setImageResource(R.drawable.ic_close)
+                setColorFilter(pal.onSurfaceVariant)
+                layoutParams = FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER)
+            })
+            Md3eStyle.applySpringPress(this, 0.92f)
+            setOnClickListener { closeSessionPicker(animate = true) }
+        })
+        card.addView(headerRow)
+
+        sessionPickerSearchClearTv = TextView(this).apply {
+            text = "✕"
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setTextColor(pal.onSurfaceVariant)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            setOnClickListener {
+                sessionPickerSearchEt.setText("")
+            }
+        }
+        sessionPickerSearchEt = EditText(this).apply {
+            hint = "Поиск по чатам…"
+            textSize = 13f
+            setTextColor(pal.onSurface)
+            setHintTextColor(pal.onSurfaceVariant)
+            background = null
+            isSingleLine = true
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val q = s?.toString().orEmpty()
+                    sessionPickerQuery = q
+                    sessionPickerSearchClearTv.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
+                    renderSessionPickerList()
+                }
+            })
+        }
+        sessionPickerSearchWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(2), dp(1), dp(4), dp(1))
+            background = GradientDrawable().apply {
+                setColor(pal.surfaceContainerHigh)
+                cornerRadius = dp(16).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
+            ).apply { bottomMargin = dp(8) }
+            addView(sessionPickerSearchEt)
+            addView(sessionPickerSearchClearTv)
+        }
+        card.addView(sessionPickerSearchWrap)
+
+        sessionPickerScroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = MeasureSpec.makeMeasureSpec(sessionPickerMaxHeightPx.coerceAtLeast(dp(120)), MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        sessionPickerList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        sessionPickerScroll.addView(sessionPickerList)
+        card.addView(sessionPickerScroll)
+        return card
+    }
+
+    private fun clearPickerDotAnimators() {
+        for (anim in pickerDotAnimators) {
+            anim.cancel()
+        }
+        pickerDotAnimators.clear()
+    }
+
+    private fun toggleSessionPicker() {
+        if (isSessionPickerOpen) {
+            closeSessionPicker(animate = true)
+        } else {
+            openSessionPicker()
+        }
+    }
+
+    private fun openSessionPicker() {
+        if (isDismissing) return
+        if (isLassoActive) setLassoMode(false)
+        hideKeyboard()
+        updateFeedMaxHeight()
+        isSessionPickerOpen = true
+        sessionPickerQuery = ""
+        sessionPickerSearchEt.setText("")
+        sessionPickerSearchClearTv.visibility = View.GONE
+        renderSessionPickerList()
+        feedScroll.visibility = View.GONE
+        sessionPickerCard.animate().cancel()
+        sessionPickerCard.visibility = View.VISIBLE
+        sessionPickerCard.alpha = 0f
+        sessionPickerCard.translationY = dpF(16f)
+        sessionPickerCard.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(190L)
+            .setInterpolator(DecelerateInterpolator(2.1f))
+            .start()
+        sessionPickerScroll.post { sessionPickerScroll.scrollTo(0, 0) }
+        updateChatsChipUi(animateActions = false)
+    }
+
+    private fun closeSessionPicker(animate: Boolean) {
+        if (!::sessionPickerCard.isInitialized) {
+            isSessionPickerOpen = false
+            return
+        }
+        val wasOpen = isSessionPickerOpen
+        isSessionPickerOpen = false
+        clearPickerDotAnimators()
+        if (sessionPickerSearchEt.hasFocus()) {
+            sessionPickerSearchEt.clearFocus()
+            hideKeyboard()
+        }
+        sessionPickerQuery = ""
+        if (sessionPickerSearchEt.text?.isNotEmpty() == true) {
+            sessionPickerSearchEt.setText("")
+        }
+        sessionPickerSearchClearTv.visibility = View.GONE
+        sessionPickerCard.animate().cancel()
+        if (animate && wasOpen && sessionPickerCard.visibility == View.VISIBLE) {
+            sessionPickerCard.animate()
+                .alpha(0f)
+                .translationY(dpF(14f))
+                .setDuration(140L)
+                .withEndAction {
+                    if (!isSessionPickerOpen) {
+                        sessionPickerCard.visibility = View.GONE
+                        sessionPickerCard.alpha = 1f
+                        sessionPickerCard.translationY = 0f
+                        if (feedList.childCount > 0) feedScroll.visibility = View.VISIBLE
+                    }
+                }
+                .start()
+        } else {
+            sessionPickerCard.visibility = View.GONE
+            sessionPickerCard.alpha = 1f
+            sessionPickerCard.translationY = 0f
+            if (feedList.childCount > 0) feedScroll.visibility = View.VISIBLE
+        }
+        updateChatsChipUi(animateActions = false)
+    }
+
+    private fun findSessionSearchSnippet(session: ChatSession, queryLow: String): String? {
+        if (queryLow.isEmpty() || session.title.lowercase().contains(queryLow)) return null
+        val matched = session.messages.lastOrNull { it.body.lowercase().contains(queryLow) } ?: return null
+        val flat = matched.body.replace("\n", " ").replace(pickerWsRegex, " ").trim()
+        val idx = flat.lowercase().indexOf(queryLow)
+        if (idx < 0) return flat.take(52)
+        val start = (idx - 12).coerceAtLeast(0)
+        val end = (idx + queryLow.length + 32).coerceAtMost(flat.length)
+        return (if (start > 0) "…" else "") + flat.substring(start, end) + (if (end < flat.length) "…" else "")
+    }
+
+    private fun renderSessionPickerList() {
+        clearPickerDotAnimators()
+        sessionPickerList.removeAllViews()
+        val allSessions = ChatHistoryStore.getAllSessions(this)
+        val showSearch = allSessions.size > 6
+        sessionPickerSearchWrap.visibility = if (showSearch) View.VISIBLE else View.GONE
+
+        val qLow = if (showSearch) sessionPickerQuery.trim().lowercase() else ""
+        val filtered = if (qLow.isEmpty()) {
+            allSessions
+        } else {
+            allSessions.filter { s ->
+                s.title.lowercase().contains(qLow) ||
+                    s.messages.any { it.body.lowercase().contains(qLow) }
+            }
+        }
+        sessionPickerCountTv.text = if (qLow.isEmpty()) {
+            allSessions.size.toString()
+        } else {
+            "${filtered.size}/${allSessions.size}"
+        }
+
+        if (filtered.isEmpty()) {
+            sessionPickerList.addView(TextView(this).apply {
+                text = if (allSessions.isEmpty()) "Сохранённых чатов пока нет" else "Ничего не найдено"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(pal.onSurfaceVariant)
+                setPadding(dp(12), dp(18), dp(12), dp(18))
+            })
+            return
+        }
+
+        val pinned = filtered.filter { it.isPinned }
+        val regular = filtered.filter { !it.isPinned }
+        val curSid = overlaySessionId
+
+        fun addSection(label: String, topDp: Int) {
+            sessionPickerList.addView(TextView(this).apply {
+                text = label
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(pal.onSurfaceVariant)
+                setPadding(dp(6), dp(topDp), dp(6), dp(5))
+            })
+        }
+
+        fun addGroup(group: List<ChatSession>, bottomSpaceDp: Int) {
+            val size = group.size
+            group.forEachIndexed { idx, s ->
+                val isSelected = s.id == curSid
+                val isLive = ChatStreamHub.isRunning(s.id)
+                val snippet = findSessionSearchSnippet(s, qLow)
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(11), dp(9), dp(11), dp(9))
+                    background = Md3eStyle.segmentedDrawable(
+                        bgColor = if (isSelected) pal.secondaryContainer else pal.surfaceContainerHigh,
+                        index = idx,
+                        count = size,
+                        density = density,
+                        outerDp = 16f,
+                        innerDp = 5f,
+                        strokeColor = if (isSelected) pal.primary else null
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = if (idx < size - 1) dp(3) else dp(bottomSpaceDp)
+                    }
+                    Md3eStyle.applySpringPress(this, 0.975f)
+                    setOnClickListener {
+                        if (s.id == overlaySessionId) {
+                            closeSessionPicker(animate = true)
+                        } else {
+                            hideKeyboard()
+                            restorePendingOverlaySession(s.id)
+                        }
+                    }
+                }
+
+                if (s.isPinned) {
+                    row.addView(Md3eHeartIconView(this, pal, filled = true, sizeDp = 16, tintColor = pal.primary).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(9) }
+                    })
+                } else {
+                    row.addView(ImageView(this).apply {
+                        setImageResource(R.drawable.ic_chat)
+                        setColorFilter(if (isSelected) pal.primary else pal.onSurfaceVariant)
+                        layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(9) }
+                    })
+                }
+
+                val textCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = if (isLive) dp(8) else 0
+                    }
+                }
+                textCol.addView(TextView(this).apply {
+                    text = s.title.ifBlank { "Новый чат" }
+                    textSize = 13.2f
+                    typeface = Typeface.create("sans-serif-medium", if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(if (isSelected) pal.onSecondaryContainer else pal.onSurface)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                val userCount = s.messages.count { it.role == "user" }
+                textCol.addView(TextView(this).apply {
+                    text = snippet ?: "${pickerTimeFmt.format(Date(s.updatedAt))} • $userCount сообщ."
+                    textSize = 10.8f
+                    setTextColor(if (snippet != null) pal.primary else pal.onSurfaceVariant)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                row.addView(textCol)
+
+                if (isLive) {
+                    val liveWrap = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val dot = View(this).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(pal.primary)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(4) }
+                    }
+                    val pulse = android.animation.ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.25f).apply {
+                        duration = 650L
+                        repeatCount = android.animation.ValueAnimator.INFINITE
+                        repeatMode = android.animation.ValueAnimator.REVERSE
+                        start()
+                    }
+                    pickerDotAnimators.add(pulse)
+                    liveWrap.addView(dot)
+                    liveWrap.addView(TextView(this).apply {
+                        text = "идёт"
+                        textSize = 10.5f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                        setTextColor(pal.primary)
+                    })
+                    row.addView(liveWrap)
+                }
+
+                sessionPickerList.addView(row)
+            }
+        }
+
+        if (pinned.isNotEmpty()) {
+            addSection("Закреплённые", topDp = 0)
+            addGroup(pinned, bottomSpaceDp = if (regular.isNotEmpty()) 8 else 0)
+            if (regular.isNotEmpty()) {
+                addSection("Недавние", topDp = 2)
+                addGroup(regular, bottomSpaceDp = 0)
+            }
+        } else {
+            addGroup(regular, bottomSpaceDp = 0)
+        }
+    }
+
+    private fun updateChatsChipUi(animateActions: Boolean) {
+        if (!::chatsChipBtn.isInitialized) return
+        val hasSession = overlaySessionId != null
+        val screenW = resources.displayMetrics.widthPixels
+        val reserved = if (hasSession) dp(272) else dp(196)
+        chatsChipLabelTv.maxWidth = (screenW - reserved).coerceIn(dp(48), dp(164))
+        val label = when {
+            isSessionPickerOpen -> "Чаты"
+            hasSession && overlaySessionTitle.isNotBlank() -> overlaySessionTitle
+            else -> "Чаты"
+        }
+        chatsChipLabelTv.text = label
+        chatsChipChevronTv.text = if (isSessionPickerOpen) "▴" else "▾"
+
+        val bg = chatsChipBtn.background as? GradientDrawable
+        if (isSessionPickerOpen) {
+            bg?.setColor(pal.secondaryContainer)
+            bg?.setStroke(dp(1), pal.primary)
+            chatsChipIconIv.setColorFilter(pal.primary)
+            chatsChipLabelTv.setTextColor(pal.onSecondaryContainer)
+            chatsChipChevronTv.setTextColor(pal.primary)
+        } else {
+            bg?.setColor(Color.argb(242, Color.red(pal.surfaceContainerHigh), Color.green(pal.surfaceContainerHigh), Color.blue(pal.surfaceContainerHigh)))
+            bg?.setStroke(dp(1), pal.outlineVariant)
+            chatsChipIconIv.setColorFilter(if (hasSession) pal.primary else pal.onSurfaceVariant)
+            chatsChipLabelTv.setTextColor(pal.onSurface)
+            chatsChipChevronTv.setTextColor(pal.onSurfaceVariant)
+        }
+
+        if (hasSession) {
+            if (newChatIconBtn.visibility != View.VISIBLE) {
+                newChatIconBtn.visibility = View.VISIBLE
+                if (animateActions) {
+                    newChatIconBtn.alpha = 0f
+                    newChatIconBtn.animate().alpha(1f).setDuration(200L).start()
+                } else {
+                    newChatIconBtn.alpha = 1f
+                }
+            }
+            if (openInChatIconBtn.visibility != View.VISIBLE) {
+                openInChatIconBtn.visibility = View.VISIBLE
+                if (animateActions) {
+                    openInChatIconBtn.alpha = 0f
+                    openInChatIconBtn.animate().alpha(1f).setDuration(200L).start()
+                } else {
+                    openInChatIconBtn.alpha = 1f
+                }
+            }
+        } else {
+            newChatIconBtn.animate().cancel()
+            openInChatIconBtn.animate().cancel()
+            newChatIconBtn.visibility = View.GONE
+            openInChatIconBtn.visibility = View.GONE
+        }
+    }
+
     private fun showFeed() {
         updateFeedMaxHeight()
-        if (feedScroll.visibility != View.VISIBLE) feedScroll.visibility = View.VISIBLE
-        if (overlaySessionId != null && newChatChipTv.visibility != View.VISIBLE) {
-            newChatChipTv.visibility = View.VISIBLE
-            newChatChipTv.alpha = 0f
-            newChatChipTv.animate().alpha(1f).setDuration(200L).start()
+        if (!isSessionPickerOpen && feedScroll.visibility != View.VISIBLE) {
+            feedScroll.visibility = View.VISIBLE
         }
-        if (overlaySessionId != null && openInChatChipTv.visibility != View.VISIBLE) {
-            openInChatChipTv.visibility = View.VISIBLE
-            openInChatChipTv.alpha = 0f
-            openInChatChipTv.animate().alpha(1f).setDuration(200L).start()
-        }
+        updateChatsChipUi(animateActions = true)
     }
 
     private fun scrollFeedToBottom() {
@@ -951,6 +1478,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     }
 
     private fun toggleLassoMode() {
+        if (isSessionPickerOpen) closeSessionPicker(animate = false)
         if (isLassoActive) { setLassoMode(false); return }
         hideKeyboard()
         lifecycleScope.launch {
@@ -1152,6 +1680,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         if (rawText.isEmpty() && atts.isEmpty()) return
 
         hideKeyboard()
+        if (isSessionPickerOpen) closeSessionPicker(animate = false)
         if (isLassoActive) setLassoMode(false)
 
         if (isAgentMode) {
@@ -1175,6 +1704,8 @@ class AssistOverlayActivity : AppCompatActivity() {
         ChatNotificationManager.setActiveAssistSession(this, sid)
         val prior = ChatHistoryStore.getSession(this, sid)?.messages?.toList().orEmpty()
         ChatHistoryStore.appendUserMessage(this, sid, prompt, atts)
+        overlaySessionTitle = ChatHistoryStore.getSession(this, sid)?.title?.trim().orEmpty()
+            .ifEmpty { prompt.replace("\n", " ").trim() }
 
         showFeed()
         appendUserBubbleToFeed(prompt, atts, animate = true)
@@ -1290,6 +1821,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         if (isDismissing) return
         isDismissing = true
         hideKeyboard()
+        if (isSessionPickerOpen) closeSessionPicker(animate = false)
         handedOffToMain = false
         activeChatJob?.cancel()
         activeReveal?.cancel()
@@ -1358,6 +1890,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         handedOffToMain = keepStreamAlive
         minimizedToBackground = !keepStreamAlive && streamRunningNow
         hideKeyboard()
+        if (isSessionPickerOpen) closeSessionPicker(animate = false)
         activeChatJob?.cancel()
         activeChatJob = null
         activeReveal?.cancel()
@@ -1387,6 +1920,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         if (isLassoActive) { setLassoMode(false); return }
+        if (isSessionPickerOpen) { closeSessionPicker(animate = true); return }
         dismissSmoothly()
     }
 
@@ -1416,6 +1950,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        clearPickerDotAnimators()
         activeChatJob?.cancel()
         activeReveal?.cancel()
         val sid = overlaySessionId
