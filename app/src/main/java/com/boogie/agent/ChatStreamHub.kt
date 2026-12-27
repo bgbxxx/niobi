@@ -40,7 +40,19 @@ object ChatStreamHub {
     private val hubScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val flows = ConcurrentHashMap<String, MutableStateFlow<HubStreamState>>()
     private val jobs = ConcurrentHashMap<String, Job>()
-    private val saveOnCancel = ConcurrentHashMap<String, Boolean>()
+    private val saveOnCancelByJob = ConcurrentHashMap<Job, Boolean>()
+    private val cancelLock = Any()
+
+    private fun formatCleanModel(providerName: String, rawModel: String): String {
+        val m = rawModel.trim()
+        val p = providerName.trim()
+        if (m.isEmpty()) return ""
+        return if (p.isNotEmpty() && m.startsWith("$p/", ignoreCase = true)) {
+            m.substring(p.length + 1).trim()
+        } else {
+            m
+        }
+    }
 
     fun getStreamFlow(sessionId: String): StateFlow<HubStreamState>? =
         flows[sessionId]?.asStateFlow()
@@ -97,9 +109,10 @@ object ChatStreamHub {
                     }
                 }
 
+                val cleanModel = formatCleanModel(res.providerName, res.modelUsed)
                 val header = when {
                     res.isError -> "Ошибка ${res.providerName}"
-                    includeModelInHeader && res.modelUsed.isNotBlank() -> "${res.providerName} • ${res.modelUsed}"
+                    includeModelInHeader && cleanModel.isNotBlank() -> "${res.providerName} • $cleanModel"
                     else -> res.providerName
                 }
                 val finalReply = res.reply.ifBlank { lastSnap }
@@ -135,9 +148,10 @@ object ChatStreamHub {
                     m
                 }
 
+                val readyLabel = if (cleanModel.isNotBlank()) "${res.providerName}/$cleanModel" else res.providerName
                 NiobiEventBus.emit(
                     if (res.isError) NiobiLogTag.ERR else NiobiLogTag.API,
-                    if (res.isError) "Чат ошибка: ${res.providerName}" else "Ответ готов: ${res.providerName}/${res.modelUsed} (${res.latencyMs} мс)"
+                    if (res.isError) "Чат ошибка: ${res.providerName}" else "Ответ готов: $readyLabel (${res.latencyMs} мс)"
                 )
                 stateFlow.value = stateFlow.value.copy(
                     status = HubStreamStatus.COMPLETED,
@@ -155,7 +169,8 @@ object ChatStreamHub {
                     replyText = finalReply
                 )
             } catch (_: CancellationException) {
-                val shouldSave = saveOnCancel.remove(sessionId) ?: false
+                val curJob = coroutineContext[Job]
+                val shouldSave = if (curJob != null) saveOnCancelByJob.remove(curJob) ?: false else false
                 NiobiEventBus.emit(NiobiLogTag.UI, "Стрим чата остановлен (savePartial=$shouldSave)")
                 if (shouldSave) {
                     val partial = lastSnap
@@ -245,10 +260,14 @@ object ChatStreamHub {
                 )
             } finally {
                 val currentJob = coroutineContext[Job]
-                if (jobs[sessionId] === currentJob) {
-                    jobs.remove(sessionId)
+                synchronized(cancelLock) {
+                    if (currentJob != null) {
+                        if (jobs[sessionId] === currentJob) {
+                            jobs.remove(sessionId)
+                        }
+                        saveOnCancelByJob.remove(currentJob)
+                    }
                 }
-                saveOnCancel.remove(sessionId)
                 hubScope.launch {
                     delay(30_000L)
                     if (flows[sessionId] === stateFlow && stateFlow.value.status != HubStreamStatus.RUNNING) {
@@ -257,15 +276,25 @@ object ChatStreamHub {
                 }
             }
         }
-        jobs[sessionId] = job
+        synchronized(cancelLock) {
+            jobs[sessionId] = job
+        }
         return stateFlow.asStateFlow()
     }
 
     fun cancel(sessionId: String, savePartial: Boolean = false) {
-        val job = jobs.remove(sessionId) ?: return
-        saveOnCancel[sessionId] = savePartial
+        val job: Job?
+        val shouldCancelNet: Boolean
+        synchronized(cancelLock) {
+            job = jobs.remove(sessionId)
+            if (job != null) {
+                saveOnCancelByJob[job] = savePartial
+            }
+            shouldCancelNet = job != null && savePartial && jobs.isEmpty()
+        }
+        if (job == null) return
         job.cancel()
-        if (savePartial && jobs.isEmpty()) {
+        if (shouldCancelNet) {
             GeminiChatClient.cancelActiveChatRequests()
         }
     }

@@ -65,7 +65,7 @@ object NiobiEventBus {
             detail = if (cleanDet.isNotEmpty()) cleanDet.take(1600) else if (cleanSum.length > 220) cleanSum.take(1600) else ""
         )
         synchronized(lock) {
-            if (ring.size >= MAX_EVENTS) ring.removeFirst()
+            while (ring.size >= MAX_EVENTS) ring.removeFirst()
             ring.addLast(ev)
         }
         _revision.value = ev.id
@@ -75,20 +75,31 @@ object NiobiEventBus {
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) return
         val low = trimmed.lowercase()
+        val headLow = low.take(140)
         val tag = when {
-            low.contains("-err]") || low.contains("-exc]") || low.contains("http 401") ||
-                low.contains("http 402") || low.contains("http 403") || low.contains("http 404") ||
-                low.contains("http 429") || low.contains("http 500") || low.contains("http 502") ||
-                low.contains("http 503") || low.contains("ошибка") || low.contains("timeout") ||
-                low.contains("exception") || low.contains("failed") -> NiobiLogTag.ERR
-            low.contains("[web-search]") || low.contains("[chat-search]") || low.contains("tavily") ||
-                low.contains("exa") || low.contains("serper") || low.contains("websearch") -> NiobiLogTag.SEARCH
-            low.contains("[chat-api]") || low.contains("[chat-fallback]") || low.contains("[chat-provider]") ||
-                low.contains("[api]") || low.contains("[api-provider]") || low.contains("[chat-req]") ||
-                low.contains("[chat-resp]") -> NiobiLogTag.API
-            low.contains("[diff]") || low.contains("[vision]") || low.contains("[pause]") ||
-                low.contains("[wait]") || low.contains("[stop]") || low.contains("[done]") ||
-                low.contains("[keybot]") -> NiobiLogTag.AGENT
+            headLow.startsWith("[chat-req]") || headLow.startsWith("[chat-resp]") ||
+                headLow.startsWith("[router]") || headLow.startsWith("[sticky]") ||
+                headLow.startsWith("[dev-strict]") || headLow.startsWith("[chat-cont]") -> NiobiLogTag.API
+            headLow.startsWith("[web-search]") || headLow.startsWith("[chat-search]") -> {
+                if (headLow.contains("http 429") || headLow.contains("http 401") || headLow.contains("http 403") || headLow.contains(" err:")) {
+                    NiobiLogTag.ERR
+                } else {
+                    NiobiLogTag.SEARCH
+                }
+            }
+            headLow.contains("-err]") || headLow.contains("-exc]") || headLow.contains("[chat-warn]") ||
+                headLow.contains("http 400") || headLow.contains("http 401") ||
+                headLow.contains("http 402") || headLow.contains("http 403") || headLow.contains("http 404") ||
+                headLow.contains("http 429") || headLow.contains("http 500") || headLow.contains("http 502") ||
+                headLow.contains("http 503") || headLow.contains("http 504") ||
+                headLow.contains("ошибка") || headLow.contains("timeout") ||
+                headLow.contains("exception") || headLow.contains("failed") -> NiobiLogTag.ERR
+            headLow.contains("[chat-api]") || headLow.contains("[chat-fallback]") || headLow.contains("[chat-provider]") ||
+                headLow.contains("[api]") || headLow.contains("[api-provider]") -> NiobiLogTag.API
+            headLow.contains("[diff]") || headLow.contains("[vision]") || headLow.contains("[pause]") ||
+                headLow.contains("[wait]") || headLow.contains("[stop]") || headLow.contains("[done]") ||
+                headLow.contains("[keybot]") -> NiobiLogTag.AGENT
+            headLow.contains("tavily") || headLow.contains("exa") || headLow.contains("serper") || headLow.contains("websearch") -> NiobiLogTag.SEARCH
             else -> defaultTag
         }
         val flat = trimmed.replace("\n", " ").trim()

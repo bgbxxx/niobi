@@ -81,13 +81,17 @@ object WebSearchEngine {
         """<td[^>]+class=['"][^'"]*result-snippet[^'"]*['"][^>]*>(.*?)</td>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
-    private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+    private val HTML_TAG_REGEX = Regex("""</?[a-zA-Z!][^>]*>""")
     private val NUM_ENTITY_REGEX = Regex("""&#(\d+);""")
     private val HEX_ENTITY_REGEX = Regex("""&#x([0-9a-fA-F]+);""")
     private val MULTI_WS_REGEX = Regex("""\s+""")
     private val CYRILLIC_REGEX = Regex("""[А-Яа-яЁё]""")
-    private val WEATHER_QUERY_REGEX = Regex("""(погод|weather|температур|прогноз\s+погод)""", RegexOption.IGNORE_CASE)
-    private val WEATHER_CITY_IN_REGEX = Regex("""(?:^|\s)(?:в|во|по|in)\s+([А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{2,30})""", RegexOption.IGNORE_CASE)
+    private val WEATHER_QUERY_REGEX = Regex("""(погод|weather|прогноз\s+погод|температур\w*\s+(?:воздух|на\s+улиц|за\s+окном|в\s+[А-Яа-яЁёA-Za-z]))""", RegexOption.IGNORE_CASE)
+    private val NON_WEATHER_TEMP_REGEX = Regex("""(кипен|плавлен|процессор|видеокарт|\bcpu\b|\bgpu\b|цпу|тел[аеу]|болезн|градусник|лихорад|жар\b|ожогов|двигат|охлажден|духовк)""", RegexOption.IGNORE_CASE)
+    private val TOMORROW_QUERY_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z])(?:завтра|tomorrow)(?![А-Яа-яЁёA-Za-z])""", RegexOption.IGNORE_CASE)
+    private val TODAY_NOW_QUERY_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z])(?:сейчас|сегодня|now|today)(?![А-Яа-яЁёA-Za-z])""", RegexOption.IGNORE_CASE)
+    private val WEATHER_CITY_AFTER_WORD_REGEX = Regex("""(?:погод\w*|weather|прогноз\w*)\s+(?:(?:на\s+\S+|сейчас|сегодня|завтра|now|today|tomorrow)\s+){0,2}(?:в|во|по|in)\s+([А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{1,28}(?:\s+[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{1,24})?)""", RegexOption.IGNORE_CASE)
+    private val WEATHER_CITY_IN_REGEX = Regex("""(?:^|\s)(?:в|во|по|in)\s+([А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{1,28}(?:\s+[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z\-]{1,24})?)""", RegexOption.IGNORE_CASE)
     private val CITY_SPLIT_REGEX = Regex("""[\s,?!.;:]+""")
     private val DEDUP_NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}]+""")
     private val SHORT_DATE_REGEX = Regex("""(\d{1,2}\s+[A-Za-z]{3}\s+\d{4}|\d{4}-\d{2}-\d{2})""")
@@ -104,7 +108,7 @@ object WebSearchEngine {
         RegexOption.IGNORE_CASE
     )
     private val NEWS_QUERY_REGEX = Regex(
-        """(новост|случил|произош|сегодня|вчера|взлом|атак|матч|сч[её]т|итог|побед|выш[её]л|вышла|вышли|анонс|news\b|today\b|yesterday\b|latest\s+news|breach|hack)""",
+        """(новост|случил|произош|взлом|атак|(?<![А-Яа-яЁё])матч\w*|(?<![А-Яа-яЁё])сч[её]т\s+(?:матч|игр|встреч)|(?<![А-Яа-яЁё])итог[аи]?\s+(?:дня|недели|матч|турнир|выбор)|победил\w*|выш[её]л|вышла|вышли|анонс|\bnews\b|\blatest\s+news\b|\bbreach\b|\bhack\b)""",
         RegexOption.IGNORE_CASE
     )
     private val NOISE_HOSTS = setOf("ya.ru", "www.ya.ru", "yandex.ru", "www.yandex.ru", "google.com", "www.google.com")
@@ -124,7 +128,7 @@ object WebSearchEngine {
         val low = url.lowercase()
         return low.contains("news.google.com/rss/articles/") ||
             low.contains("bing.com/news/apiclick") ||
-            low.length > 180
+            low.length > 260
     }
 
     private fun looksLikeCodeOrCss(segment: String): Boolean {
@@ -134,8 +138,30 @@ object WebSearchEngine {
         return false
     }
 
+    private fun monoNowMs(): Long = android.os.SystemClock.elapsedRealtime()
+
     private fun markCooldown(provider: SearchProvider, apiKey: String, ms: Long) {
-        apiKeyCooldownUntilMs["${provider.id}|$apiKey"] = System.currentTimeMillis() + ms
+        val slot = "${provider.id}|$apiKey"
+        val until = monoNowMs() + ms
+        while (true) {
+            val prev = apiKeyCooldownUntilMs[slot]
+            if (prev == null) {
+                if (apiKeyCooldownUntilMs.putIfAbsent(slot, until) == null) break
+            } else {
+                if (prev >= until) break
+                if (apiKeyCooldownUntilMs.replace(slot, prev, until)) break
+            }
+        }
+        if (apiKeyCooldownUntilMs.size > 64) {
+            val now = monoNowMs()
+            for ((k, v) in apiKeyCooldownUntilMs) {
+                if (v <= now) apiKeyCooldownUntilMs.remove(k, v)
+            }
+        }
+    }
+
+    private fun isWeatherQueryText(query: String): Boolean {
+        return WEATHER_QUERY_REGEX.containsMatchIn(query) && !NON_WEATHER_TEMP_REGEX.containsMatchIn(query)
     }
 
     private suspend fun fetchPageExcerpt(url: String, query: String): String {
@@ -147,14 +173,14 @@ object WebSearchEngine {
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.7")
                 .get()
                 .build()
-            GeminiKeyValidator.executeCancellable(pageClient, req) { resp ->
+            GeminiKeyValidator.executeCancellable(pageClient, req, timeoutMs = 1550L) { resp ->
                 if (!resp.isSuccessful) return@executeCancellable ""
                 val ct = resp.header("Content-Type").orEmpty().lowercase()
                 if (ct.isNotEmpty() && !ct.contains("text/html") && !ct.contains("text/plain")) return@executeCancellable ""
-                val raw = resp.body?.string()?.take(160_000).orEmpty()
+                val raw = GeminiKeyValidator.readBodyLimited(resp, 160_000)
                 if (raw.isBlank()) return@executeCancellable ""
                 val stripped = UNCLOSED_STYLE_SCRIPT_REGEX.replace(SCRIPT_STYLE_REGEX.replace(raw, " "), " ")
-                val text = cleanText(stripped)
+                val text = cleanHtmlText(stripped)
                 if (text.length < 80) return@executeCancellable ""
                 val terms = query.lowercase().split(CITY_SPLIT_REGEX).filter { it.length >= 3 }
                 val sentences = text.split(Regex("""(?<=[.!?…])\s+|\s+\|\s+"""))
@@ -179,36 +205,97 @@ object WebSearchEngine {
         }
     }
 
-    private fun extractWeatherCity(query: String): String {
-        val afterIn = WEATHER_CITY_IN_REGEX.find(query)?.groupValues?.getOrNull(1)?.trim()
-        if (!afterIn.isNullOrBlank()) return afterIn
-        val stop = setOf("погода", "погоду", "погоде", "сейчас", "сегодня", "завтра", "прогноз", "температура", "ощущается", "осадки", "ветер", "weather", "now", "today", "forecast", "декабря", "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября")
-        return query.split(CITY_SPLIT_REGEX)
-            .firstOrNull { w -> w.length >= 4 && w.none { it.isDigit() } && w.lowercase() !in stop }
-            .orEmpty()
+    private val WEATHER_STOP_WORDS = setOf(
+        "погода", "погоду", "погоде", "погоды", "сейчас", "сегодня", "завтра", "послезавтра",
+        "прогноз", "температура", "температуру", "ощущается", "осадки", "ветер", "градусов",
+        "какая", "какой", "сколько", "будет", "покажи", "скажи", "посмотри", "найди", "узнай",
+        "проверь", "подскажи", "напиши", "интернете", "инете", "сети", "гугле", "яндексе",
+        "онлайне", "улице", "окном", "воздуха", "weather", "now", "today", "tomorrow",
+        "forecast", "what", "check", "internet", "online", "декабря", "января", "февраля",
+        "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
+        "неделю", "выходные", "утром", "днём", "днем", "вечером", "ночью"
+    )
+
+    private fun trimCityCandidate(raw: String): String {
+        val words = raw.trim().split(MULTI_WS_REGEX).filter { it.isNotBlank() }
+        val kept = mutableListOf<String>()
+        for (w in words) {
+            val clean = w.trim(',', '.', '?', '!', ';', ':')
+            if (clean.length < 2 || clean.any { it.isDigit() }) break
+            if (clean.lowercase() in WEATHER_STOP_WORDS) break
+            kept.add(clean)
+            if (kept.size >= 2) break
+        }
+        return kept.joinToString(" ")
     }
 
-    private suspend fun fetchLiveWeatherHit(query: String): WebSearchHit? {
+    private fun extractWeatherCity(query: String): String {
+        WEATHER_CITY_AFTER_WORD_REGEX.find(query)?.groupValues?.getOrNull(1)?.let { m ->
+            val cleaned = trimCityCandidate(m)
+            if (cleaned.length >= 3) return cleaned
+        }
+        for (match in WEATHER_CITY_IN_REGEX.findAll(query)) {
+            val raw = match.groupValues.getOrNull(1).orEmpty()
+            val cleaned = trimCityCandidate(raw)
+            if (cleaned.length >= 3) return cleaned
+        }
+        val tokens = query.split(CITY_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.length >= 4 && it.none { ch -> ch.isDigit() } && it.lowercase() !in WEATHER_STOP_WORDS }
+        return tokens.firstOrNull().orEmpty()
+    }
+
+    private fun weatherCodeDesc(code: Int): String = when (code) {
+        0 -> "ясно"
+        1, 2 -> "переменная облачность"
+        3 -> "пасмурно"
+        45, 48 -> "туман"
+        51, 53, 55, 56, 57 -> "морось"
+        61, 63, 65, 66, 67, 80, 81, 82 -> "дождь"
+        71, 73, 75, 77, 85, 86 -> "снег"
+        95, 96, 99 -> "гроза"
+        else -> "переменные условия"
+    }
+
+    private suspend fun fetchLiveWeatherHit(query: String, budgetMs: Long = 2500L): WebSearchHit? {
         val rawCity = extractWeatherCity(query)
         if (rawCity.isBlank()) return null
+        val deadlineMs = monoNowMs() + budgetMs
         val candidates = LinkedHashSet<String>().apply {
             add(rawCity)
-            val low = rawCity.lowercase()
-            if (rawCity.length > 4 && (low.endsWith("е") || low.endsWith("у") || low.endsWith("а") || low.endsWith("и"))) {
-                val stem = rawCity.dropLast(1)
-                add(stem); add(stem + "а"); add(stem + "ь")
-            }
-            if (rawCity.length > 5 && (low.endsWith("ой") || low.endsWith("ом") || low.endsWith("ам"))) {
-                add(rawCity.dropLast(2) + "а"); add(rawCity.dropLast(2))
+            val words = rawCity.split(' ').filter { it.isNotBlank() }
+            if (words.size == 2) {
+                val w1 = words[0]
+                val w2 = words[1]
+                val w1Nom = when {
+                    w1.lowercase().endsWith("ем") -> w1.dropLast(2) + "ий"
+                    w1.lowercase().endsWith("ом") -> w1.dropLast(2) + "ий"
+                    w1.lowercase().endsWith("ой") -> w1.dropLast(2) + "ая"
+                    else -> w1
+                }
+                val w2Nom = if (w2.length > 4 && w2.lowercase().endsWith("е")) w2.dropLast(1) else w2
+                add("$w1Nom $w2Nom")
+                if (w2.length > 4 && w2.lowercase().endsWith("е")) add("$w1 ${w2.dropLast(1)}")
+            } else {
+                val low = rawCity.lowercase()
+                if (rawCity.length > 4 && (low.endsWith("е") || low.endsWith("у") || low.endsWith("а") || low.endsWith("и"))) {
+                    val stem = rawCity.dropLast(1)
+                    add(stem); add(stem + "а"); add(stem + "ь")
+                }
+                if (rawCity.length > 5 && (low.endsWith("ой") || low.endsWith("ом") || low.endsWith("ам"))) {
+                    add(rawCity.dropLast(2) + "а"); add(rawCity.dropLast(2))
+                }
             }
         }
         var place: JSONObject? = null
         for (cand in candidates) {
+            val rem = deadlineMs - monoNowMs()
+            if (rem < 350L) break
             try {
                 val geoUrl = "https://geocoding-api.open-meteo.com/v1/search?name=${URLEncoder.encode(cand, "UTF-8")}&count=1&language=ru&format=json"
-                GeminiKeyValidator.executeCancellable(client, Request.Builder().url(geoUrl).header("User-Agent", UA).build()) { resp ->
+                GeminiKeyValidator.executeCancellable(client, Request.Builder().url(geoUrl).header("User-Agent", UA).build(), timeoutMs = minOf(rem, 1200L)) { resp ->
                     if (!resp.isSuccessful) return@executeCancellable
-                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results")
+                    val arr = JSONObject(GeminiKeyValidator.readBodyLimited(resp, 32_000)).optJSONArray("results")
                     if (arr != null && arr.length() > 0) place = arr.getJSONObject(0)
                 }
             } catch (e: Exception) {
@@ -219,43 +306,85 @@ object WebSearchEngine {
         val pObj = place ?: return null
         val lat = pObj.optDouble("latitude", Double.NaN)
         val lon = pObj.optDouble("longitude", Double.NaN)
-        if (lat.isNaN() || lon.isNaN()) return null
+        if (!lat.isFinite() || !lon.isFinite()) return null
         val cityName = pObj.optString("name", rawCity)
         val admin = pObj.optString("admin1", "")
+        val locLabel = if (admin.isNotBlank() && !admin.equals(cityName, true)) "$cityName ($admin)" else cityName
+        val wantsTomorrowOnly = TOMORROW_QUERY_REGEX.containsMatchIn(query) && !TODAY_NOW_QUERY_REGEX.containsMatchIn(query)
+        val remForecast = deadlineMs - monoNowMs()
+        if (remForecast < 350L) return null
         return try {
-            val fUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,surface_pressure&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto&forecast_days=2"
-            GeminiKeyValidator.executeCancellable(client, Request.Builder().url(fUrl).header("User-Agent", UA).build()) { resp ->
+            val fUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,surface_pressure&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto&forecast_days=2"
+            GeminiKeyValidator.executeCancellable(client, Request.Builder().url(fUrl).header("User-Agent", UA).build(), timeoutMs = remForecast) { resp ->
                 if (!resp.isSuccessful) return@executeCancellable null
-                val root = JSONObject(resp.body?.string().orEmpty())
-                val cur = root.optJSONObject("current") ?: return@executeCancellable null
+                val root = JSONObject(GeminiKeyValidator.readBodyLimited(resp, 48_000))
                 val daily = root.optJSONObject("daily")
-                val temp = cur.optDouble("temperature_2m", Double.NaN)
-                if (temp.isNaN()) return@executeCancellable null
-                val feels = cur.optDouble("apparent_temperature", temp).let { if (it.isNaN()) temp else it }
-                val hum = cur.optInt("relative_humidity_2m", 0)
-                val windMs = cur.optDouble("wind_speed_10m", 0.0).let { if (it.isNaN()) 0.0 else it } / 3.6
-                val precip = cur.optDouble("precipitation", 0.0).let { if (it.isNaN()) 0.0 else it }
-                val pressHpa = cur.optDouble("surface_pressure", Double.NaN)
-                val pressStr = if (!pressHpa.isNaN() && pressHpa > 0.0) ", давление ${(pressHpa * 0.750062).toInt()} мм рт. ст." else ""
-                val wDesc = when (cur.optInt("weather_code", -1)) {
-                    0 -> "ясно"
-                    1, 2 -> "переменная облачность"
-                    3 -> "пасмурно"
-                    45, 48 -> "туман"
-                    51, 53, 55, 56, 57 -> "морось"
-                    61, 63, 65, 66, 67, 80, 81, 82 -> "дождь"
-                    71, 73, 75, 77, 85, 86 -> "снег"
-                    95, 96, 99 -> "гроза"
-                    else -> "переменные условия"
+                if (wantsTomorrowOnly && daily != null) {
+                    val tMinArr = daily.optJSONArray("temperature_2m_min")
+                    val tMaxArr = daily.optJSONArray("temperature_2m_max")
+                    val timeArr = daily.optJSONArray("time")
+                    val tMin1 = if (tMinArr != null && tMinArr.length() > 1 && !tMinArr.isNull(1)) tMinArr.optDouble(1, Double.NaN) else Double.NaN
+                    val tMax1 = if (tMaxArr != null && tMaxArr.length() > 1 && !tMaxArr.isNull(1)) tMaxArr.optDouble(1, Double.NaN) else Double.NaN
+                    if (tMin1.isFinite() && tMax1.isFinite()) {
+                        val dateStr = if (timeArr != null && timeArr.length() > 1) timeArr.optString(1, "") else ""
+                        val codeArr = daily.optJSONArray("weather_code")
+                        val wCode1 = if (codeArr != null && codeArr.length() > 1 && !codeArr.isNull(1)) codeArr.optInt(1, -1) else -1
+                        val pArr = daily.optJSONArray("precipitation_sum")
+                        val pSum1 = if (pArr != null && pArr.length() > 1 && !pArr.isNull(1)) pArr.optDouble(1, Double.NaN) else Double.NaN
+                        val parts = mutableListOf(
+                            "от %.1f°C до %.1f°C".format(java.util.Locale.US, tMin1, tMax1),
+                            weatherCodeDesc(wCode1)
+                        )
+                        if (pSum1.isFinite()) parts.add("осадки %.1f мм".format(java.util.Locale.US, pSum1))
+                        val dateTag = if (dateStr.isNotBlank()) " ($dateStr)" else ""
+                        return@executeCancellable WebSearchHit(
+                            title = "Прогноз погоды на завтра в $locLabel$dateTag (Open-Meteo)",
+                            snippet = "Прогноз на завтра$dateTag в $locLabel: ${parts.joinToString(", ")}",
+                            url = "https://open-meteo.com/",
+                            engine = "OpenMeteo",
+                            date = dateStr
+                        )
+                    }
                 }
-                val tMin = daily?.optJSONArray("temperature_2m_min")?.optDouble(0)
-                val tMax = daily?.optJSONArray("temperature_2m_max")?.optDouble(0)
-                val rangeStr = if (tMin != null && tMax != null && !tMin.isNaN() && !tMax.isNaN()) {
-                    " | Сегодня: от %.1f°C до %.1f°C".format(java.util.Locale.US, tMin, tMax)
+                val cur = root.optJSONObject("current") ?: return@executeCancellable null
+                val temp = if (!cur.isNull("temperature_2m")) cur.optDouble("temperature_2m", Double.NaN) else Double.NaN
+                if (!temp.isFinite()) return@executeCancellable null
+                val details = mutableListOf<String>()
+                val feels = if (!cur.isNull("apparent_temperature")) cur.optDouble("apparent_temperature", Double.NaN) else Double.NaN
+                val tempPart = if (feels.isFinite()) {
+                    "%.1f°C (ощущается как %.1f°C)".format(java.util.Locale.US, temp, feels)
+                } else {
+                    "%.1f°C".format(java.util.Locale.US, temp)
+                }
+                details.add(tempPart)
+                if (!cur.isNull("weather_code")) {
+                    details.add(weatherCodeDesc(cur.optInt("weather_code", -1)))
+                }
+                val windKmh = if (!cur.isNull("wind_speed_10m")) cur.optDouble("wind_speed_10m", Double.NaN) else Double.NaN
+                if (windKmh.isFinite()) details.add("ветер %.1f м/с".format(java.util.Locale.US, windKmh / 3.6))
+                if (!cur.isNull("relative_humidity_2m")) {
+                    val hum = cur.optInt("relative_humidity_2m", -1)
+                    if (hum in 0..100) details.add("влажность $hum%")
+                }
+                val precip = if (!cur.isNull("precipitation")) cur.optDouble("precipitation", Double.NaN) else Double.NaN
+                if (precip.isFinite()) details.add("осадки %.1f мм".format(java.util.Locale.US, precip))
+                val pressHpa = if (!cur.isNull("surface_pressure")) cur.optDouble("surface_pressure", Double.NaN) else Double.NaN
+                if (pressHpa.isFinite() && pressHpa > 0.0) {
+                    details.add("давление ${(pressHpa * 0.750062).toInt()} мм рт. ст.")
+                }
+                val tMinArr = daily?.optJSONArray("temperature_2m_min")
+                val tMaxArr = daily?.optJSONArray("temperature_2m_max")
+                val tMin0 = if (tMinArr != null && tMinArr.length() > 0 && !tMinArr.isNull(0)) tMinArr.optDouble(0, Double.NaN) else Double.NaN
+                val tMax0 = if (tMaxArr != null && tMaxArr.length() > 0 && !tMaxArr.isNull(0)) tMaxArr.optDouble(0, Double.NaN) else Double.NaN
+                val rangeStr = if (tMin0.isFinite() && tMax0.isFinite()) {
+                    " | Сегодня: от %.1f°C до %.1f°C".format(java.util.Locale.US, tMin0, tMax0)
                 } else ""
-                val locLabel = if (admin.isNotBlank() && !admin.equals(cityName, true)) "$cityName ($admin)" else cityName
-                val snippet = "Сейчас в $locLabel: %.1f°C (ощущается как %.1f°C), $wDesc, ветер %.1f м/с, влажность $hum%%, осадки %.1f мм$pressStr$rangeStr"
-                    .format(java.util.Locale.US, temp, feels, windMs, precip)
+                val tomorrowStr = if (TOMORROW_QUERY_REGEX.containsMatchIn(query) && tMinArr != null && tMaxArr != null && tMinArr.length() > 1 && tMaxArr.length() > 1) {
+                    val tMin1 = if (!tMinArr.isNull(1)) tMinArr.optDouble(1, Double.NaN) else Double.NaN
+                    val tMax1 = if (!tMaxArr.isNull(1)) tMaxArr.optDouble(1, Double.NaN) else Double.NaN
+                    if (tMin1.isFinite() && tMax1.isFinite()) " | Завтра: от %.1f°C до %.1f°C".format(java.util.Locale.US, tMin1, tMax1) else ""
+                } else ""
+                val snippet = "Сейчас в $locLabel: ${details.joinToString(", ")}$rangeStr$tomorrowStr"
                 WebSearchHit(
                     title = "Актуальная погода в $locLabel (Open-Meteo)",
                     snippet = snippet,
@@ -274,24 +403,25 @@ object WebSearchEngine {
         query: String,
         apiKey: String,
         maxResults: Int,
+        timeoutMs: Long,
         log: ((String) -> Unit)?
     ): List<WebSearchHit>? {
-        val payload = JSONObject().apply {
-            put("api_key", apiKey)
-            put("query", query)
-            put("search_depth", "basic")
-            put("max_results", maxResults.coerceIn(3, 10))
-            put("include_answer", false)
-            put("include_raw_content", false)
-        }.toString()
-        val req = Request.Builder()
-            .url("https://api.tavily.com/search")
-            .header("Authorization", "Bearer $apiKey")
-            .header("Content-Type", "application/json")
-            .post(payload.toRequestBody(jsonMedia))
-            .build()
         return try {
-            GeminiKeyValidator.executeCancellable(apiClient, req) { resp ->
+            val payload = JSONObject().apply {
+                put("api_key", apiKey)
+                put("query", query)
+                put("search_depth", "basic")
+                put("max_results", maxResults.coerceIn(3, 10))
+                put("include_answer", false)
+                put("include_raw_content", false)
+            }.toString()
+            val req = Request.Builder()
+                .url("https://api.tavily.com/search")
+                .header("Authorization", "Bearer $apiKey")
+                .header("Content-Type", "application/json")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            GeminiKeyValidator.executeCancellable(apiClient, req, timeoutMs = timeoutMs) { resp ->
                 val code = resp.code
                 val body = resp.body?.string().orEmpty()
                 if (code == 429 || code == 432 || code == 433) {
@@ -325,9 +455,9 @@ object WebSearchEngine {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
-                        val title = cleanText(o.optString("title", "")).take(160)
-                        val content = cleanText(o.optString("content", "")).take(520)
-                        val url = o.optString("url", "").trim().take(240)
+                        val title = cleanPlainText(o.optString("title", "")).take(160)
+                        val content = cleanPlainText(o.optString("content", "")).take(520)
+                        val url = o.optString("url", "").trim()
                         val date = formatShortDate(o.optString("published_date", ""))
                         if (title.isEmpty() && content.isEmpty()) continue
                         hits.add(
@@ -355,23 +485,24 @@ object WebSearchEngine {
         query: String,
         apiKey: String,
         maxResults: Int,
+        timeoutMs: Long,
         log: ((String) -> Unit)?
     ): List<WebSearchHit>? {
-        val payload = JSONObject().apply {
-            put("query", query)
-            put("numResults", maxResults.coerceIn(3, 10))
-            put("type", "auto")
-            put("contents", JSONObject().put("text", JSONObject().put("maxCharacters", 520)))
-        }.toString()
-        val req = Request.Builder()
-            .url("https://api.exa.ai/search")
-            .header("x-api-key", apiKey)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .post(payload.toRequestBody(jsonMedia))
-            .build()
         return try {
-            GeminiKeyValidator.executeCancellable(apiClient, req) { resp ->
+            val payload = JSONObject().apply {
+                put("query", query)
+                put("numResults", maxResults.coerceIn(3, 10))
+                put("type", "auto")
+                put("contents", JSONObject().put("text", JSONObject().put("maxCharacters", 520)))
+            }.toString()
+            val req = Request.Builder()
+                .url("https://api.exa.ai/search")
+                .header("x-api-key", apiKey)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            GeminiKeyValidator.executeCancellable(apiClient, req, timeoutMs = timeoutMs) { resp ->
                 val code = resp.code
                 val body = resp.body?.string().orEmpty()
                 if (code == 429) {
@@ -392,14 +523,14 @@ object WebSearchEngine {
                 val hits = mutableListOf<WebSearchHit>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val title = cleanText(o.optString("title", "")).take(160)
-                    val url = o.optString("url", "").trim().take(240)
-                    val text = cleanText(o.optString("text", ""))
+                    val title = cleanPlainText(o.optString("title", "")).take(160)
+                    val url = o.optString("url", "").trim()
+                    val text = cleanPlainText(o.optString("text", ""))
                     val highlights = buildString {
                         val hArr = o.optJSONArray("highlights")
                         if (hArr != null) {
                             for (j in 0 until minOf(2, hArr.length())) {
-                                val hs = cleanText(hArr.optString(j, ""))
+                                val hs = cleanPlainText(hArr.optString(j, ""))
                                 if (hs.isNotBlank()) {
                                     if (isNotEmpty()) append(" | ")
                                     append(hs)
@@ -407,7 +538,7 @@ object WebSearchEngine {
                             }
                         }
                     }
-                    val snippet = text.ifBlank { highlights }.ifBlank { cleanText(o.optString("summary", "")) }.take(540)
+                    val snippet = text.ifBlank { highlights }.ifBlank { cleanPlainText(o.optString("summary", "")) }.take(540)
                     val date = formatShortDate(o.optString("publishedDate", ""))
                     if (title.isEmpty() && snippet.isEmpty()) continue
                     hits.add(
@@ -434,17 +565,18 @@ object WebSearchEngine {
         query: String,
         apiKey: String,
         maxResults: Int,
+        timeoutMs: Long,
         log: ((String) -> Unit)?
     ): List<WebSearchHit>? {
-        val q = URLEncoder.encode(query, "UTF-8")
-        val req = Request.Builder()
-            .url("https://api.search.tinyfish.ai?query=$q")
-            .header("X-API-Key", apiKey)
-            .header("Accept", "application/json")
-            .get()
-            .build()
         return try {
-            GeminiKeyValidator.executeCancellable(apiClient, req) { resp ->
+            val q = URLEncoder.encode(query, "UTF-8")
+            val req = Request.Builder()
+                .url("https://api.search.tinyfish.ai?query=$q")
+                .header("X-API-Key", apiKey)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            GeminiKeyValidator.executeCancellable(apiClient, req, timeoutMs = timeoutMs) { resp ->
                 val code = resp.code
                 val body = resp.body?.string().orEmpty()
                 if (code == 429) {
@@ -476,9 +608,9 @@ object WebSearchEngine {
                 val hits = mutableListOf<WebSearchHit>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val title = cleanText(o.optString("title", "").ifBlank { o.optString("name", "") }).take(160)
-                    val url = o.optString("url", "").ifBlank { o.optString("link", "") }.trim().take(240)
-                    val snippet = cleanText(
+                    val title = cleanPlainText(o.optString("title", "").ifBlank { o.optString("name", "") }).take(160)
+                    val url = o.optString("url", "").ifBlank { o.optString("link", "") }.trim()
+                    val snippet = cleanPlainText(
                         o.optString("snippet", "")
                             .ifBlank { o.optString("description", "") }
                             .ifBlank { o.optString("content", "") }
@@ -516,23 +648,24 @@ object WebSearchEngine {
         query: String,
         apiKey: String,
         maxResults: Int,
+        timeoutMs: Long,
         log: ((String) -> Unit)?
     ): List<WebSearchHit>? {
-        val payload = JSONObject().apply {
-            put("query", query)
-            put("freshness", "noLimit")
-            put("summary", true)
-            put("count", maxResults.coerceIn(3, 10))
-        }.toString()
-        val req = Request.Builder()
-            .url("https://api.langsearch.com/v1/web-search")
-            .header("Authorization", "Bearer $apiKey")
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .post(payload.toRequestBody(jsonMedia))
-            .build()
         return try {
-            GeminiKeyValidator.executeCancellable(apiClient, req) { resp ->
+            val payload = JSONObject().apply {
+                put("query", query)
+                put("freshness", "noLimit")
+                put("summary", true)
+                put("count", maxResults.coerceIn(3, 10))
+            }.toString()
+            val req = Request.Builder()
+                .url("https://api.langsearch.com/v1/web-search")
+                .header("Authorization", "Bearer $apiKey")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            GeminiKeyValidator.executeCancellable(apiClient, req, timeoutMs = timeoutMs) { resp ->
                 val code = resp.code
                 val body = resp.body?.string().orEmpty()
                 if (code == 429) {
@@ -568,9 +701,9 @@ object WebSearchEngine {
                 val hits = mutableListOf<WebSearchHit>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val title = cleanText(o.optString("name", "").ifBlank { o.optString("title", "") }).take(160)
-                    val url = o.optString("url", "").trim().take(240)
-                    val snippet = cleanText(
+                    val title = cleanPlainText(o.optString("name", "").ifBlank { o.optString("title", "") }).take(160)
+                    val url = o.optString("url", "").trim()
+                    val snippet = cleanPlainText(
                         o.optString("summary", "")
                             .ifBlank { o.optString("snippet", "") }
                             .ifBlank { o.optString("description", "") }
@@ -606,23 +739,24 @@ object WebSearchEngine {
         apiKey: String,
         maxResults: Int,
         isRu: Boolean,
+        timeoutMs: Long,
         log: ((String) -> Unit)?
     ): List<WebSearchHit>? {
-        val payload = JSONObject().apply {
-            put("q", query)
-            put("num", maxResults.coerceIn(3, 10))
-            put("gl", if (isRu) "ru" else "us")
-            put("hl", if (isRu) "ru" else "en")
-        }.toString()
-        val req = Request.Builder()
-            .url("https://google.serper.dev/search")
-            .header("X-API-KEY", apiKey)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .post(payload.toRequestBody(jsonMedia))
-            .build()
         return try {
-            GeminiKeyValidator.executeCancellable(apiClient, req) { resp ->
+            val payload = JSONObject().apply {
+                put("q", query)
+                put("num", maxResults.coerceIn(3, 10))
+                put("gl", if (isRu) "ru" else "us")
+                put("hl", if (isRu) "ru" else "en")
+            }.toString()
+            val req = Request.Builder()
+                .url("https://google.serper.dev/search")
+                .header("X-API-KEY", apiKey)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            GeminiKeyValidator.executeCancellable(apiClient, req, timeoutMs = timeoutMs) { resp ->
                 val code = resp.code
                 val body = resp.body?.string().orEmpty()
                 if (code == 429) {
@@ -630,7 +764,9 @@ object WebSearchEngine {
                     log?.invoke("[WEB-SEARCH] Serper HTTP 429 (лимит) — пробую резерв")
                     return@executeCancellable null
                 }
-                if (code == 400 || code == 401 || code == 402 || code == 403) {
+                val lowErr = body.lowercase()
+                val isAuthOrCredit400 = code == 400 && (lowErr.contains("credit") || lowErr.contains("api key") || lowErr.contains("unauthorized") || lowErr.contains("quota"))
+                if (code == 401 || code == 402 || code == 403 || isAuthOrCredit400) {
                     markCooldown(SearchProvider.SERPER, apiKey, 1_800_000L)
                     log?.invoke("[WEB-SEARCH] Serper HTTP $code (ключ/кредиты) — пробую резерв")
                     return@executeCancellable null
@@ -642,28 +778,28 @@ object WebSearchEngine {
                 val root = JSONObject(body)
                 val hits = mutableListOf<WebSearchHit>()
                 root.optJSONObject("answerBox")?.let { ab ->
-                    val ansText = cleanText(ab.optString("answer", "").ifBlank { ab.optString("snippet", "") }).take(520)
-                    val abTitle = cleanText(ab.optString("title", "").ifBlank { "Быстрый ответ (Google)" }).take(140)
+                    val ansText = cleanPlainText(ab.optString("answer", "").ifBlank { ab.optString("snippet", "") }).take(520)
+                    val abTitle = cleanPlainText(ab.optString("title", "").ifBlank { "Быстрый ответ (Google)" }).take(140)
                     if (ansText.isNotBlank()) {
                         hits.add(
                             WebSearchHit(
                                 title = abTitle,
                                 snippet = ansText,
-                                url = ab.optString("link", "").trim().take(240),
+                                url = ab.optString("link", "").trim(),
                                 engine = "Serper"
                             )
                         )
                     }
                 }
                 root.optJSONObject("knowledgeGraph")?.let { kg ->
-                    val desc = cleanText(kg.optString("description", "")).take(420)
-                    val kgTitle = cleanText(kg.optString("title", "")).take(140)
+                    val desc = cleanPlainText(kg.optString("description", "")).take(420)
+                    val kgTitle = cleanPlainText(kg.optString("title", "")).take(140)
                     if (kgTitle.isNotBlank() && desc.isNotBlank()) {
                         hits.add(
                             WebSearchHit(
                                 title = kgTitle,
                                 snippet = desc,
-                                url = kg.optString("website", "").trim().take(240),
+                                url = kg.optString("website", "").trim(),
                                 engine = "Serper"
                             )
                         )
@@ -673,9 +809,9 @@ object WebSearchEngine {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
-                        val title = cleanText(o.optString("title", "")).take(160)
-                        val snippet = cleanText(o.optString("snippet", "")).take(460)
-                        val url = o.optString("link", "").trim().take(240)
+                        val title = cleanPlainText(o.optString("title", "")).take(160)
+                        val snippet = cleanPlainText(o.optString("snippet", "")).take(460)
+                        val url = o.optString("link", "").trim()
                         val date = formatShortDate(o.optString("date", ""))
                         if (title.isEmpty() && snippet.isEmpty()) continue
                         hits.add(
@@ -699,6 +835,22 @@ object WebSearchEngine {
         }
     }
 
+    private fun normalizeUrlForDedup(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val base = trimmed.substringBefore("#")
+        val qIdx = base.indexOf('?')
+        if (qIdx < 0) return base.lowercase().trimEnd('/')
+        val pathPart = base.substring(0, qIdx).lowercase().trimEnd('/')
+        val keptParams = base.substring(qIdx + 1).split('&')
+            .filter { p ->
+                val k = p.substringBefore('=').lowercase()
+                k.isNotEmpty() && !k.startsWith("utm_") && k != "fbclid" && k != "gclid" && k != "yclid" && k != "ref"
+            }
+            .sorted()
+        return if (keptParams.isEmpty()) pathPart else "$pathPart?${keptParams.joinToString("&")}"
+    }
+
     suspend fun search(
         query: String,
         maxResults: Int = 8,
@@ -706,83 +858,94 @@ object WebSearchEngine {
         log: ((String) -> Unit)? = null
     ): WebSearchResponse = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim().replace(MULTI_WS_REGEX, " ").take(180)
-        if (cleanQuery.isEmpty()) {
+        if (cleanQuery.isEmpty() || maxResults <= 0) {
             return@withContext WebSearchResponse(cleanQuery, emptyList(), emptyList())
         }
 
-        val nowMs = System.currentTimeMillis()
+        val nowMs = monoNowMs()
         val activePairs = providerKeys.mapNotNull { (prov, rawKey) ->
             val k = rawKey.trim()
             if (k.length < 10) return@mapNotNull null
-            if ((apiKeyCooldownUntilMs["${prov.id}|$k"] ?: 0L) > nowMs) return@mapNotNull null
+            val slot = "${prov.id}|$k"
+            val until = apiKeyCooldownUntilMs[slot] ?: 0L
+            if (until > nowMs) return@mapNotNull null
+            if (until > 0L) apiKeyCooldownUntilMs.remove(slot, until)
             prov to k
         }
         val cacheScope = if (activePairs.isNotEmpty()) "api:${activePairs.first().first.id}" else "free"
-        val cacheKey = "$cacheScope|${cleanQuery.lowercase()}"
+        val cacheKey = "$cacheScope|$maxResults|${cleanQuery.lowercase()}"
         val cached = searchCache[cacheKey]
-        if (cached != null && nowMs - cached.savedAtMs <= CACHE_TTL_MS) {
+        if (cached != null && nowMs - cached.savedAtMs in 0L..CACHE_TTL_MS) {
             log?.invoke("[WEB-SEARCH] \"$cleanQuery\" -> ${cached.resp.hits.size} рез. из кэша (${cached.resp.enginesUsed.joinToString("+")})")
             return@withContext cached.resp
         }
 
-        val startMs = android.os.SystemClock.uptimeMillis()
+        val startMs = monoNowMs()
         val isRu = CYRILLIC_REGEX.containsMatchIn(cleanQuery)
-        val isWeatherQuery = WEATHER_QUERY_REGEX.containsMatchIn(cleanQuery)
+        val isWeatherQuery = isWeatherQueryText(cleanQuery)
         val combined = mutableListOf<WebSearchHit>()
-        val engines = LinkedHashSet<String>()
+        var liveWeather: WebSearchHit? = null
+        var weatherAttempted = false
 
-        // 1. Быстрый путь через настроенные Search API (в порядке приоритета)
+        // 1. Быстрый путь через настроенные Search API (в порядке приоритета, с общим бюджетом 10 с)
         if (activePairs.isNotEmpty()) {
             var apiHits: List<WebSearchHit>? = null
-            var liveWeather: WebSearchHit? = null
+            var winningProvider: SearchProvider? = null
+            val apiDeadlineMs = monoNowMs() + 10_000L
             coroutineScope {
                 val weatherDef = if (isWeatherQuery) {
-                    async { withTimeoutOrNull(2600L) { fetchLiveWeatherHit(cleanQuery) } }
+                    weatherAttempted = true
+                    async { withTimeoutOrNull(2600L) { fetchLiveWeatherHit(cleanQuery, 2500L) } }
                 } else null
                 for ((prov, key) in activePairs) {
-                    val res = when (prov) {
-                        SearchProvider.TAVILY -> fetchTavily(cleanQuery, key, maxResults, log)
-                        SearchProvider.EXA -> fetchExa(cleanQuery, key, maxResults, log)
-                        SearchProvider.TINYSEARCH -> fetchTinySearch(cleanQuery, key, maxResults, log)
-                        SearchProvider.LANGSEARCH -> fetchLangSearch(cleanQuery, key, maxResults, log)
-                        SearchProvider.SERPER -> fetchSerper(cleanQuery, key, maxResults, isRu, log)
+                    val remMs = apiDeadlineMs - monoNowMs()
+                    if (remMs < 800L) {
+                        log?.invoke("[WEB-SEARCH] Общий бюджет API исчерпан — перехожу на бесплатный поиск")
+                        break
+                    }
+                    val reqTimeout = minOf(remMs, 7500L)
+                    val res = withTimeoutOrNull(reqTimeout + 250L) {
+                        when (prov) {
+                            SearchProvider.TAVILY -> fetchTavily(cleanQuery, key, maxResults, reqTimeout, log)
+                            SearchProvider.EXA -> fetchExa(cleanQuery, key, maxResults, reqTimeout, log)
+                            SearchProvider.TINYSEARCH -> fetchTinySearch(cleanQuery, key, maxResults, reqTimeout, log)
+                            SearchProvider.LANGSEARCH -> fetchLangSearch(cleanQuery, key, maxResults, reqTimeout, log)
+                            SearchProvider.SERPER -> fetchSerper(cleanQuery, key, maxResults, isRu, reqTimeout, log)
+                        }
                     }
                     if (!res.isNullOrEmpty()) {
                         apiHits = res
+                        winningProvider = prov
                         break
                     }
                 }
                 liveWeather = weatherDef?.await()
             }
             if (!apiHits.isNullOrEmpty()) {
-                liveWeather?.let {
-                    combined.add(it)
-                    engines.add("OpenMeteo")
-                }
-                for (h in apiHits!!) {
-                    combined.add(h)
-                    engines.add(h.engine)
-                }
+                liveWeather?.let { combined.add(it) }
+                combined.addAll(apiHits!!)
                 val finalHits = combined.take(maxResults)
-                val durMs = android.os.SystemClock.uptimeMillis() - startMs
-                log?.invoke("[WEB-SEARCH] \"$cleanQuery\" -> ${finalHits.size} рез. за ${durMs}ms (${engines.joinToString("+")})")
-                val resp = WebSearchResponse(cleanQuery, finalHits, engines.toList())
-                putCache(cacheKey, resp)
+                val finalEngines = finalHits.map { it.engine }.distinct()
+                val durMs = monoNowMs() - startMs
+                log?.invoke("[WEB-SEARCH] \"$cleanQuery\" -> ${finalHits.size} рез. за ${durMs}ms (${finalEngines.joinToString("+")})")
+                val resp = WebSearchResponse(cleanQuery, finalHits, finalEngines)
+                val actualScope = winningProvider?.let { "api:${it.id}" } ?: cacheScope
+                putCache("$actualScope|$maxResults|${cleanQuery.lowercase()}", resp)
                 return@withContext resp
             }
         }
 
-        // 2. Встроенный бесплатный поиск: гонка движков с кворумом и мягким дедлайном
+        // 2. Встроенный бесплатный поиск: гонка движков с кворумом по уникальным валидным результатам
         val resultsMap = ConcurrentHashMap<String, List<WebSearchHit>>()
+        val quorumUniqueKeys = ConcurrentHashMap.newKeySet<String>()
         val doneAll = AtomicInteger(0)
         val doneWithHits = AtomicInteger(0)
-        val totalHits = AtomicInteger(0)
         val quorumSignal = CompletableDeferred<Unit>()
         val allDoneSignal = CompletableDeferred<Unit>()
 
         coroutineScope {
-            val weatherDef = if (isWeatherQuery) {
-                async { withTimeoutOrNull(2800L) { fetchLiveWeatherHit(cleanQuery) } }
+            val weatherDef = if (isWeatherQuery && !weatherAttempted) {
+                async { withTimeoutOrNull(2600L) { fetchLiveWeatherHit(cleanQuery, 2500L) } }
             } else null
 
             fun launchEngine(key: String, block: suspend () -> List<WebSearchHit>) = launch {
@@ -794,10 +957,20 @@ object WebSearchEngine {
                     emptyList()
                 }
                 resultsMap[key] = hits
-                if (hits.isNotEmpty()) {
+                var validCount = 0
+                for (h in hits) {
+                    if (isNoiseUrl(h.url)) continue
+                    val uKey = normalizeUrlForDedup(h.url)
+                    val tKey = h.title.lowercase().replace(DEDUP_NON_ALNUM_REGEX, "")
+                    val qKey = uKey.ifEmpty { tKey }
+                    if (qKey.isNotEmpty()) {
+                        quorumUniqueKeys.add(qKey)
+                        validCount++
+                    }
+                }
+                if (validCount > 0) {
                     val dh = doneWithHits.incrementAndGet()
-                    val th = totalHits.addAndGet(hits.size)
-                    if (dh >= 2 && th >= 6) quorumSignal.complete(Unit)
+                    if (dh >= 2 && quorumUniqueKeys.size >= minOf(6, maxResults)) quorumSignal.complete(Unit)
                 }
                 if (doneAll.incrementAndGet() >= 4) {
                     quorumSignal.complete(Unit)
@@ -819,11 +992,10 @@ object WebSearchEngine {
             if (jBingNews.isActive) jBingNews.cancel()
             if (jGNews.isActive) jGNews.cancel()
 
-            val liveWeather = weatherDef?.await()
-            if (liveWeather != null) {
-                combined.add(liveWeather)
-                engines.add("OpenMeteo")
+            if (liveWeather == null) {
+                liveWeather = weatherDef?.await()
             }
+            liveWeather?.let { combined.add(it) }
         }
 
         val ddgHits = resultsMap["DDG"].orEmpty()
@@ -831,7 +1003,7 @@ object WebSearchEngine {
         val bingNewsHits = resultsMap["BingNews"].orEmpty()
         val gNewsHits = resultsMap["GNews"].orEmpty()
 
-        val isNewsQuery = NEWS_QUERY_REGEX.containsMatchIn(cleanQuery)
+        val isNewsQuery = !isWeatherQuery && NEWS_QUERY_REGEX.containsMatchIn(cleanQuery)
         val hasWebHits = (ddgHits.size + bingWebHits.size) >= 3
         val buckets = if (isNewsQuery) {
             listOf(bingNewsHits, gNewsHits, ddgHits, bingWebHits)
@@ -840,35 +1012,39 @@ object WebSearchEngine {
             listOf(ddgHits, bingWebHits, bingNewsHits.take(newsCap), gNewsHits.take(newsCap))
         }
 
-        for (round in 0 until 5) {
+        val maxRounds = buckets.maxOfOrNull { it.size } ?: 0
+        for (round in 0 until maxRounds) {
             for (b in buckets) {
                 val hit = b.getOrNull(round) ?: continue
                 combined.add(hit)
-                engines.add(hit.engine)
             }
         }
 
-        if (combined.size < 2) {
-            val wikiHits = withTimeoutOrNull(3000L) { fetchWikipedia(cleanQuery, isRu) } ?: emptyList()
-            for (h in wikiHits) {
-                combined.add(h)
-                engines.add(h.engine)
-            }
-        }
-
-        val seenKeys = HashSet<String>()
+        val seenUrls = HashSet<String>()
+        val seenTitles = HashSet<String>()
         val deduped = mutableListOf<WebSearchHit>()
         var newsCount = 0
-        for (h in combined) {
-            if (h.engine != "OpenMeteo" && isNoiseUrl(h.url)) continue
-            if (!isNewsQuery && hasWebHits && (h.engine == "GNews" || h.engine == "BingNews") && newsCount >= 2) continue
-            val titleKey = h.title.lowercase().replace(DEDUP_NON_ALNUM_REGEX, "").take(48)
-            val urlKey = h.url.substringBefore("?").lowercase().trimEnd('/')
-            val key = if (titleKey.length >= 8) titleKey else urlKey
-            if (key.isEmpty() || !seenKeys.add(key)) continue
-            if (h.engine == "GNews" || h.engine == "BingNews") newsCount++
-            deduped.add(h)
-            if (deduped.size >= maxResults) break
+        fun appendDeduped(items: List<WebSearchHit>) {
+            for (h in items) {
+                if (deduped.size >= maxResults) break
+                if (h.engine != "OpenMeteo" && isNoiseUrl(h.url)) continue
+                if (!isNewsQuery && hasWebHits && (h.engine == "GNews" || h.engine == "BingNews") && newsCount >= 2) continue
+                val urlKey = normalizeUrlForDedup(h.url)
+                val titleKey = h.title.lowercase().replace(DEDUP_NON_ALNUM_REGEX, "")
+                if (urlKey.isEmpty() && titleKey.isEmpty()) continue
+                if (urlKey.isNotEmpty() && urlKey in seenUrls) continue
+                if (titleKey.length >= 12 && titleKey in seenTitles) continue
+                if (urlKey.isNotEmpty()) seenUrls.add(urlKey)
+                if (titleKey.length >= 12) seenTitles.add(titleKey)
+                if (h.engine == "GNews" || h.engine == "BingNews") newsCount++
+                deduped.add(h)
+            }
+        }
+        appendDeduped(combined)
+
+        if (deduped.size < minOf(2, maxResults)) {
+            val wikiHits = withTimeoutOrNull(3000L) { fetchWikipedia(cleanQuery, isRu) } ?: emptyList()
+            appendDeduped(wikiHits)
         }
 
         val needEnrich = deduped.withIndex()
@@ -895,20 +1071,34 @@ object WebSearchEngine {
             }
         }
 
-        val durMs = android.os.SystemClock.uptimeMillis() - startMs
-        log?.invoke("[WEB-SEARCH] \"$cleanQuery\" -> ${deduped.size} рез. за ${durMs}ms (${engines.joinToString("+").ifEmpty { "none" }})")
-        val resp = WebSearchResponse(cleanQuery, deduped, engines.toList())
-        if (deduped.isNotEmpty()) putCache(cacheKey, resp)
+        val finalEngines = deduped.map { it.engine }.distinct()
+        val durMs = monoNowMs() - startMs
+        log?.invoke("[WEB-SEARCH] \"$cleanQuery\" -> ${deduped.size} рез. за ${durMs}ms (${finalEngines.joinToString("+").ifEmpty { "none" }})")
+        val resp = WebSearchResponse(cleanQuery, deduped, finalEngines)
+        if (deduped.isNotEmpty()) putCache("free|$maxResults|${cleanQuery.lowercase()}", resp)
         resp
     }
 
     private fun putCache(key: String, resp: WebSearchResponse) {
+        val now = monoNowMs()
+        searchCache[key] = CachedSearch(now, resp)
         if (searchCache.size > 40) {
-            val now = System.currentTimeMillis()
-            searchCache.entries.removeIf { now - it.value.savedAtMs > CACHE_TTL_MS }
-            if (searchCache.size > 40) searchCache.clear()
+            synchronized(searchCache) {
+                for ((k, v) in searchCache) {
+                    if (now - v.savedAtMs > CACHE_TTL_MS || now < v.savedAtMs) {
+                        searchCache.remove(k, v)
+                    }
+                }
+                if (searchCache.size > 40) {
+                    val toEvict = searchCache.entries
+                        .sortedBy { it.value.savedAtMs }
+                        .take((searchCache.size - 32).coerceAtLeast(1))
+                    for (e in toEvict) {
+                        searchCache.remove(e.key, e.value)
+                    }
+                }
+            }
         }
-        searchCache[key] = CachedSearch(System.currentTimeMillis(), resp)
     }
 
     fun formatForPrompt(resp: WebSearchResponse): String {
@@ -924,7 +1114,7 @@ object WebSearchEngine {
                     appendLine("   ${h.snippet}")
                 }
                 if (h.url.isNotBlank() && !isRedirectJunkUrl(h.url)) {
-                    appendLine("   URL: ${h.url.take(150)}")
+                    appendLine("   URL: ${h.url}")
                 }
             }
         }.trim()
@@ -967,19 +1157,19 @@ object WebSearchEngine {
                 .header("Accept-Language", langHdr)
                 .get()
                 .build()
-            GeminiKeyValidator.executeCancellable(client, req) { resp ->
+            GeminiKeyValidator.executeCancellable(client, req, timeoutMs = 3900L) { resp ->
                 if (!resp.isSuccessful) return@executeCancellable emptyList()
-                val xml = resp.body?.string().orEmpty()
+                val xml = GeminiKeyValidator.readBodyLimited(resp, 260_000)
                 if (xml.isBlank()) return@executeCancellable emptyList()
                 val hits = mutableListOf<WebSearchHit>()
                 for (m in ITEM_REGEX.findAll(xml)) {
                     val block = m.groupValues[1]
-                    val title = cleanText(extractXmlTag(block, "title")).take(160)
+                    val title = cleanHtmlText(extractXmlTag(block, "title")).take(160)
                     if (title.isEmpty()) continue
                     val rawLink = extractXmlTag(block, "link").trim()
-                    val link = unwrapRedirectUrl(cleanText(rawLink)).take(240)
-                    val desc = cleanText(extractXmlTag(block, "description")).take(320)
-                    val pubDate = formatShortDate(cleanText(extractXmlTag(block, "pubDate")))
+                    val link = unwrapRedirectUrl(cleanPlainText(rawLink))
+                    val desc = cleanHtmlText(extractXmlTag(block, "description")).take(320)
+                    val pubDate = formatShortDate(cleanPlainText(extractXmlTag(block, "pubDate")))
                     hits.add(
                         WebSearchHit(
                             title = title,
@@ -1013,21 +1203,24 @@ object WebSearchEngine {
                 .header("Referer", "https://lite.duckduckgo.com/")
                 .post(form)
                 .build()
-            GeminiKeyValidator.executeCancellable(client, req) { resp ->
+            GeminiKeyValidator.executeCancellable(client, req, timeoutMs = 3900L) { resp ->
                 if (!resp.isSuccessful) return@executeCancellable emptyList()
-                val html = resp.body?.string().orEmpty()
+                val html = GeminiKeyValidator.readBodyLimited(resp, 260_000)
                 if (html.isBlank()) return@executeCancellable emptyList()
                 val links = DDG_LINK_REGEX.findAll(html).toList()
-                val snippets = DDG_SNIPPET_REGEX.findAll(html).map { cleanText(it.groupValues[1]) }.toList()
                 val hits = mutableListOf<WebSearchHit>()
                 for (i in links.indices) {
                     val m = links[i]
                     val href = m.groupValues[1].ifEmpty { m.groupValues[3] }
                     val rawTitle = m.groupValues[2].ifEmpty { m.groupValues[4] }
-                    val title = cleanText(rawTitle).take(160)
+                    val title = cleanHtmlText(rawTitle).take(160)
                     if (title.isEmpty()) continue
-                    val url = unwrapRedirectUrl(cleanText(href)).take(240)
-                    val snip = snippets.getOrNull(i).orEmpty().take(340)
+                    val url = unwrapRedirectUrl(cleanPlainText(href))
+                    val blockStart = (m.range.last + 1).coerceAtMost(html.length)
+                    val nextLinkStart = links.getOrNull(i + 1)?.range?.first ?: minOf(html.length, blockStart + 1400)
+                    val blockEnd = nextLinkStart.coerceIn(blockStart, html.length)
+                    val snipMatch = DDG_SNIPPET_REGEX.find(html.substring(blockStart, blockEnd))
+                    val snip = snipMatch?.groupValues?.getOrNull(1)?.let { cleanHtmlText(it) }.orEmpty().take(340)
                     hits.add(WebSearchHit(title = title, snippet = snip, url = url, engine = "DDG"))
                     if (hits.size >= 6) break
                 }
@@ -1049,15 +1242,15 @@ object WebSearchEngine {
                 .header("User-Agent", "Niobi-Android/1.0")
                 .get()
                 .build()
-            GeminiKeyValidator.executeCancellable(client, req) { resp ->
+            GeminiKeyValidator.executeCancellable(client, req, timeoutMs = 2900L) { resp ->
                 if (!resp.isSuccessful) return@executeCancellable emptyList()
-                val body = resp.body?.string().orEmpty()
+                val body = GeminiKeyValidator.readBodyLimited(resp, 96_000)
                 val arr = JSONObject(body).optJSONObject("query")?.optJSONArray("search") ?: return@executeCancellable emptyList()
                 val hits = mutableListOf<WebSearchHit>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val title = cleanText(obj.optString("title", "")).take(140)
-                    val snip = cleanText(obj.optString("snippet", "")).take(300)
+                    val title = cleanPlainText(obj.optString("title", "")).take(140)
+                    val snip = cleanHtmlText(obj.optString("snippet", "")).take(300)
                     if (title.isEmpty()) continue
                     val wikiUrl = "https://$host/wiki/" + URLEncoder.encode(title.replace(" ", "_"), "UTF-8")
                     hits.add(WebSearchHit(title = title, snippet = snip, url = wikiUrl, engine = "Wiki"))
@@ -1096,14 +1289,17 @@ object WebSearchEngine {
         return m?.groupValues?.getOrNull(1) ?: raw.take(20)
     }
 
-    private fun cleanText(raw: String): String {
+    private fun cleanHtmlText(raw: String): String {
         if (raw.isBlank()) return ""
         var s = raw.replace("<![CDATA[", "").replace("]]>", "")
         s = HTML_TAG_REGEX.replace(s, " ")
         s = decodeHtmlEntities(s)
-        if (s.contains('<') && s.contains('>')) {
-            s = HTML_TAG_REGEX.replace(s, " ")
-        }
+        return s.replace(MULTI_WS_REGEX, " ").trim()
+    }
+
+    private fun cleanPlainText(raw: String): String {
+        if (raw.isBlank()) return ""
+        val s = decodeHtmlEntities(raw.replace("<![CDATA[", "").replace("]]>", ""))
         return s.replace(MULTI_WS_REGEX, " ").trim()
     }
 

@@ -13,7 +13,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,18 +63,70 @@ object GeminiKeyValidator {
         .callTimeout(22, TimeUnit.SECONDS)
         .build()
 
+    internal fun readBodyLimited(resp: okhttp3.Response, maxBytes: Int): String {
+        val body = resp.body ?: return ""
+        return try {
+            val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+            val cap = maxBytes.coerceAtLeast(1024)
+            val baos = java.io.ByteArrayOutputStream(minOf(cap, 16_384))
+            val buf = ByteArray(8192)
+            var total = 0
+            body.byteStream().use { inp ->
+                while (total < cap) {
+                    val toRead = minOf(buf.size, cap - total)
+                    val n = inp.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    total += n
+                }
+            }
+            baos.toString(charset.name())
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            ""
+        }
+    }
+
     internal suspend fun <T> executeCancellable(
         httpClient: OkHttpClient,
         req: Request,
+        timeoutMs: Long = 0L,
         block: suspend (okhttp3.Response) -> T
     ): T {
         val call = httpClient.newCall(req)
+        if (timeoutMs > 0L) {
+            call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+        val respRef = java.util.concurrent.atomic.AtomicReference<okhttp3.Response?>(null)
+        val response = suspendCancellableCoroutine<okhttp3.Response> { cont ->
+            cont.invokeOnCancellation {
+                try { call.cancel() } catch (_: Exception) {}
+                try { respRef.getAndSet(null)?.close() } catch (_: Exception) {}
+            }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    respRef.set(response)
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        try { respRef.getAndSet(null)?.close() } catch (_: Exception) {}
+                    }
+                }
+            })
+        }
+        respRef.set(null)
         val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         val handle = job?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
+            if (cause != null) {
+                try { call.cancel() } catch (_: Exception) {}
+                try { response.close() } catch (_: Exception) {}
+            }
         }
         return try {
-            call.execute().use { resp -> block(resp) }
+            response.use { resp -> block(resp) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             job?.ensureActive()

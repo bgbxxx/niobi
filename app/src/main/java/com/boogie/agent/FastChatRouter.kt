@@ -46,6 +46,7 @@ object FastChatRouter {
     private val THINK_BLOCK_REGEX = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
 
     private val routerClient: OkHttpClient = GeminiKeyValidator.sharedHttpClient.newBuilder()
+        .dispatcher(okhttp3.Dispatcher())
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(2600, TimeUnit.MILLISECONDS)
         .writeTimeout(1800, TimeUnit.MILLISECONDS)
@@ -625,19 +626,15 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                 }
             }
 
-            val call = routerClient.newCall(req)
-            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
-            }
             try {
-                call.execute().use { resp ->
+                val res = GeminiKeyValidator.executeCancellable(routerClient, req, timeoutMs = 3200L) { resp ->
                     val code = resp.code
-                    val bodyStr = resp.body?.string().orEmpty()
+                    val bodyStr = GeminiKeyValidator.readBodyLimited(resp, 64_000)
                     if (!resp.isSuccessful || bodyStr.isBlank()) {
                         if (code == 400 && useGeminiThinkingOff && !retriedNoThinking && bodyStr.contains("thinking", ignoreCase = true)) {
                             routerNoThinkingModels.add(cand.model)
                             retriedNoThinking = true
-                            return@use
+                            return@executeCancellable null
                         }
                         val low = bodyStr.lowercase(Locale.ROOT)
                         if (code == 404 || (code == 429 && low.contains("limit: 0"))) {
@@ -658,11 +655,12 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                             customEndpointId = cand.customEndpoint?.id.orEmpty(),
                             isRouterCall = true
                         )
-                        return null to "HTTP_$code"
+                        return@executeCancellable (null to "HTTP_$code")
                     }
                     val txt = extractPlainText(cand.provider.protocol, bodyStr)
-                    return if (txt != null) txt to "" else null to "empty_content"
+                    if (txt != null) (txt to "") else (null to "empty_content")
                 }
+                if (res != null) return res
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -676,8 +674,6 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                     isRouterCall = true
                 )
                 return null to e.javaClass.simpleName
-            } finally {
-                cancelHandle?.dispose()
             }
             if (!retriedNoThinking) break
         }
