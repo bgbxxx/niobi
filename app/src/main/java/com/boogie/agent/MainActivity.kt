@@ -3944,7 +3944,7 @@ class MainActivity : AppCompatActivity() {
         copyOrExportLogs(parts.joinToString("\n\n"), forceFile = true, filePrefix = "niobi_chat")
     }
 
-    private fun copyOrExportLogs(
+    internal fun copyOrExportLogs(
         rawLogs: String,
         forceFile: Boolean = false,
         filePrefix: String = "niobi_log"

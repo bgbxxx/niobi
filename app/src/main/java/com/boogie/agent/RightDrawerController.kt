@@ -271,12 +271,27 @@ class RightDrawerController(
             if (txt.isEmpty()) {
                 Toast.makeText(activity, "Лента логов пуста", Toast.LENGTH_SHORT).show()
             } else {
-                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Niobi Live Logs", txt))
-                Toast.makeText(activity, "Логи скопированы", Toast.LENGTH_SHORT).show()
+                val host = activity as? MainActivity
+                if (host != null) {
+                    host.copyOrExportLogs(txt, forceFile = false, filePrefix = "niobi_live_logs")
+                } else {
+                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Niobi Live Logs", txt))
+                    Toast.makeText(activity, "Логи скопированы", Toast.LENGTH_SHORT).show()
+                }
             }
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(5)
+            setOnLongClickListener {
+                val txt = NiobiEventBus.exportText(logFilter)
+                val host = activity as? MainActivity
+                if (txt.isEmpty()) {
+                    Toast.makeText(activity, "Лента логов пуста", Toast.LENGTH_SHORT).show()
+                } else if (host != null) {
+                    host.copyOrExportLogs(txt, forceFile = true, filePrefix = "niobi_live_logs")
+                }
+                true
+            }
         })
 
         actionBar.addView(
