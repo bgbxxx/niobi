@@ -92,11 +92,26 @@ class AssistOverlayActivity : AppCompatActivity() {
     private var lastFeedAutoScrollY = 0
     private var currentImeLiftPx = 0
     private var feedMaxHeightPx = 0
+    private data class PickerRowRef(
+        val sessionId: String,
+        val isPinned: Boolean,
+        val row: LinearLayout,
+        val index: Int,
+        val count: Int,
+        val iconView: View,
+        val titleTv: TextView
+    )
+
     private var sessionPickerMaxHeightPx = 0
+    private var currentPickerHeightPx = 0
+    private var targetPickerHeightPx = 0
+    private var pickerHeightAnimator: android.animation.ValueAnimator? = null
+    private var pinFeedOnNextLayout = false
     private var isSessionPickerOpen = false
     private var switchAnimGen = 0
     private var sessionPickerQuery = ""
     private val pickerDotAnimators = mutableListOf<android.animation.ObjectAnimator>()
+    private val pickerRowRefs = mutableListOf<PickerRowRef>()
     private val pickerTimeFmt = SimpleDateFormat("dd MMM, HH:mm", Locale("ru"))
     private val pickerWsRegex = Regex("\\s+")
 
@@ -141,7 +156,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         prefs = PrefsManager(this)
         pal = DynamicTheme.getPalette(this)
         feedMaxHeightPx = (resources.displayMetrics.heightPixels * 0.56f).toInt()
-        sessionPickerMaxHeightPx = (resources.displayMetrics.heightPixels * 0.165f).toInt().coerceAtLeast(dp(120))
+        sessionPickerMaxHeightPx = (resources.displayMetrics.heightPixels * 0.22f).toInt().coerceIn(dp(132), dp(215))
 
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -193,6 +208,9 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private fun resetForNewChat(cancelStream: Boolean = false) {
         switchAnimGen++
+        feedScroll.animate().cancel()
+        feedScroll.alpha = 1f
+        feedScroll.translationX = 0f
         for (i in 0 until feedList.childCount) feedList.getChildAt(i)?.animate()?.cancel()
         activeChatJob?.cancel()
         activeChatJob = null
@@ -235,8 +253,9 @@ class AssistOverlayActivity : AppCompatActivity() {
         val shouldAnimateOut = animateSwitch && prevSid != null && prevSid != sessionId && feedList.childCount > 0
         val shouldAnimateIn = animateSwitch && prevSid != sessionId
         val gen = ++switchAnimGen
-        val shiftPx = (resources.displayMetrics.widthPixels * 0.28f).coerceAtLeast(dpF(90f))
+        val shiftPx = (resources.displayMetrics.widthPixels * 0.30f).coerceAtLeast(dpF(96f))
 
+        feedScroll.animate().cancel()
         AssistBackgroundManager.onOverlayOpened(sessionId)
         activeChatJob?.cancel()
         activeChatJob = null
@@ -253,7 +272,17 @@ class AssistOverlayActivity : AppCompatActivity() {
             isAgentMode = false
             updateModeChip()
         }
-        closeSessionPicker(animate = false)
+        if (isSessionPickerOpen) {
+            updatePickerSelectionHighlights(sessionId)
+            updateChatsChipUi(animateActions = false)
+        }
+
+        fun pinFeedScrollToBottomNow() {
+            val child = feedScroll.getChildAt(0) ?: return
+            val maxY = (child.bottom + feedScroll.paddingBottom - feedScroll.height).coerceAtLeast(0)
+            lastFeedAutoScrollY = maxY
+            feedScroll.scrollTo(0, maxY)
+        }
 
         fun applyRestoredSession(animateIncoming: Boolean) {
             if (gen != switchAnimGen || isFinishing || isDestroyed) return
@@ -310,51 +339,76 @@ class AssistOverlayActivity : AppCompatActivity() {
                 updateSendState()
             }
 
-            if (feedList.childCount > 0) {
-                showFeed()
-            } else {
+            if (feedList.childCount == 0) {
                 feedScroll.visibility = View.GONE
+                feedScroll.alpha = 1f
+                feedScroll.translationX = 0f
                 updateChatsChipUi(animateActions = true)
+                if (animateSwitch && isSessionPickerOpen) {
+                    closeSessionPicker(animate = true)
+                }
+                return
             }
 
-            if (animateIncoming && feedList.childCount > 0) {
-                val total = feedList.childCount
-                for (i in 0 until total) {
-                    val child = feedList.getChildAt(i) ?: continue
-                    child.animate().cancel()
-                    child.alpha = 0f
-                    child.translationX = -shiftPx
-                    val distFromBottom = (total - 1 - i).coerceAtMost(5)
-                    child.animate()
-                        .alpha(1f)
-                        .translationX(0f)
-                        .setStartDelay(distFromBottom * 18L)
-                        .setDuration(235L)
-                        .setInterpolator(DecelerateInterpolator(2.2f))
-                        .start()
+            feedAutoScrollPaused = false
+            showFeed()
+            if (animateIncoming) {
+                feedScroll.alpha = 0f
+                feedScroll.translationX = -shiftPx
+                val vto = feedScroll.viewTreeObserver
+                if (vto.isAlive) {
+                    vto.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                        override fun onPreDraw(): Boolean {
+                            val curVto = feedScroll.viewTreeObserver
+                            if (curVto.isAlive) curVto.removeOnPreDrawListener(this)
+                            if (gen != switchAnimGen || isFinishing || isDestroyed) return true
+                            pinFeedScrollToBottomNow()
+                            feedScroll.animate()
+                                .alpha(1f)
+                                .translationX(0f)
+                                .setDuration(240L)
+                                .setInterpolator(DecelerateInterpolator(2.4f))
+                                .withLayer()
+                                .withEndAction {
+                                    if (gen != switchAnimGen || isFinishing || isDestroyed) return@withEndAction
+                                    feedScroll.alpha = 1f
+                                    feedScroll.translationX = 0f
+                                    if (isSessionPickerOpen) {
+                                        closeSessionPicker(animate = true)
+                                    }
+                                }
+                                .start()
+                            return true
+                        }
+                    })
+                    feedScroll.requestLayout()
+                } else {
+                    feedScroll.alpha = 1f
+                    feedScroll.translationX = 0f
+                    scrollFeedToBottom()
+                    if (isSessionPickerOpen) closeSessionPicker(animate = true)
                 }
+            } else {
+                feedScroll.alpha = 1f
+                feedScroll.translationX = 0f
+                scrollFeedToBottom()
+                if (!animateSwitch && isSessionPickerOpen) closeSessionPicker(animate = false)
             }
-            scrollFeedToBottom()
         }
 
         if (shouldAnimateOut) {
             if (feedScroll.visibility != View.VISIBLE) feedScroll.visibility = View.VISIBLE
-            val oldCount = feedList.childCount
-            for (i in 0 until oldCount) {
-                val child = feedList.getChildAt(i) ?: continue
-                child.animate().cancel()
-                val distFromBottom = (oldCount - 1 - i).coerceAtMost(4)
-                child.animate()
-                    .alpha(0f)
-                    .translationX(shiftPx)
-                    .setStartDelay(distFromBottom * 10L)
-                    .setDuration(140L)
-                    .setInterpolator(android.view.animation.AccelerateInterpolator(1.6f))
-                    .start()
-            }
-            feedList.postDelayed({
-                applyRestoredSession(animateIncoming = true)
-            }, 175L)
+            feedScroll.animate()
+                .alpha(0f)
+                .translationX(shiftPx)
+                .setDuration(155L)
+                .setInterpolator(android.view.animation.AccelerateInterpolator(1.7f))
+                .withLayer()
+                .withEndAction {
+                    if (gen != switchAnimGen || isFinishing || isDestroyed) return@withEndAction
+                    applyRestoredSession(animateIncoming = true)
+                }
+                .start()
         } else {
             applyRestoredSession(animateIncoming = shouldAnimateIn)
         }
@@ -435,31 +489,69 @@ class AssistOverlayActivity : AppCompatActivity() {
         )
     }
 
-    private fun updateFeedMaxHeight() {
+    private fun computeAvailableContentHeightPx(): Int {
         val screenH = resources.displayMetrics.heightPixels
-        val avail = screenH - topInsetPx - navBottomPx - currentImeLiftPx - dp(140)
+        val chipH = if (::topChipRow.isInitialized && topChipRow.height > 0) topChipRow.height else dp(38)
+        val dockH = if (::dockView.isInitialized && dockView.height > 0) dockView.height else dp(56)
+        val attH = if (::attachScroll.isInitialized && attachScroll.visibility == View.VISIBLE) {
+            if (attachScroll.height > 0) attachScroll.height + dp(6) else dp(58)
+        } else 0
+        val chromeH = chipH + dockH + attH + dp(34)
+        return (screenH - topInsetPx - navBottomPx - currentImeLiftPx - chromeH).coerceAtLeast(dp(170))
+    }
+
+    private fun computePickerListMaxHeightPx(totalAvail: Int): Int {
+        val screenH = resources.displayMetrics.heightPixels
+        val hasMessages = ::feedList.isInitialized && feedList.childCount > 0
+        val minFeedH = when {
+            !hasMessages -> 0
+            currentImeLiftPx > 0 -> dp(84)
+            else -> dp(126)
+        }
+        val baseCap = if (hasMessages) {
+            (screenH * 0.22f).toInt().coerceIn(dp(132), dp(215))
+        } else {
+            (screenH * 0.34f).toInt().coerceIn(dp(160), dp(300))
+        }
+        val overhead = dp(48) + (if (::sessionPickerSearchWrap.isInitialized && sessionPickerSearchWrap.visibility == View.VISIBLE) dp(38) else 0)
+        return (totalAvail - minFeedH - overhead).coerceAtLeast(dp(72)).coerceAtMost(baseCap)
+    }
+
+    private fun applyFeedMaxHeightForPicker(pickerOccupiedPx: Int, forceRequest: Boolean = false) {
+        val screenH = resources.displayMetrics.heightPixels
+        val totalAvail = computeAvailableContentHeightPx()
         val cap = (screenH * 0.60f).toInt()
-        val next = avail.coerceIn(dp(120), cap)
-        if (abs(next - feedMaxHeightPx) >= dp(4)) {
+        val minFeed = if (currentImeLiftPx > 0) dp(80) else dp(96)
+        val next = (totalAvail - pickerOccupiedPx).coerceIn(minFeed, cap)
+        if (forceRequest || abs(next - feedMaxHeightPx) >= dp(2)) {
             feedMaxHeightPx = next
             feedScroll.requestLayout()
         }
-        val pickerCap = (screenH * 0.165f).toInt().coerceAtLeast(dp(120))
-        val nextPicker = (avail - dp(128)).coerceIn(dp(96), pickerCap)
-        if (abs(nextPicker - sessionPickerMaxHeightPx) >= dp(4)) {
-            sessionPickerMaxHeightPx = nextPicker
+    }
+
+    private fun updateFeedMaxHeight() {
+        val totalAvail = computeAvailableContentHeightPx()
+        val nextPickerListCap = computePickerListMaxHeightPx(totalAvail)
+        if (abs(nextPickerListCap - sessionPickerMaxHeightPx) >= dp(4)) {
+            sessionPickerMaxHeightPx = nextPickerListCap
             if (::sessionPickerScroll.isInitialized) {
                 sessionPickerScroll.requestLayout()
             }
         }
-        if (::sessionPickerCard.isInitialized) {
-            val targetW = computeSessionPickerWidthPx()
-            val lp = sessionPickerCard.layoutParams
-            if (lp != null && lp.width != targetW) {
-                lp.width = targetW
-                sessionPickerCard.layoutParams = lp
+        if (isSessionPickerOpen && pickerHeightAnimator?.isRunning != true && ::sessionPickerCard.isInitialized && sessionPickerCard.visibility == View.VISIBLE) {
+            val nextCardH = measurePickerTargetHeightPx()
+            if (abs(nextCardH - currentPickerHeightPx) >= dp(4)) {
+                currentPickerHeightPx = nextCardH
+                targetPickerHeightPx = nextCardH
+                (sessionPickerCard.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    lp.height = nextCardH
+                    lp.bottomMargin = dp(6)
+                    sessionPickerCard.layoutParams = lp
+                }
             }
         }
+        val occupied = if (currentPickerHeightPx > 0) currentPickerHeightPx + dp(6) else 0
+        applyFeedMaxHeightForPicker(occupied)
     }
 
     private fun buildUi() {
@@ -534,7 +626,7 @@ class AssistOverlayActivity : AppCompatActivity() {
             private val fadeBotPx = dpF(32f)
 
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val capped = MeasureSpec.makeMeasureSpec(feedMaxHeightPx.coerceAtLeast(dp(120)), MeasureSpec.AT_MOST)
+                val capped = MeasureSpec.makeMeasureSpec(feedMaxHeightPx.coerceAtLeast(dp(80)), MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
             }
 
@@ -605,6 +697,17 @@ class AssistOverlayActivity : AppCompatActivity() {
                 feedAutoScrollPaused = false
             } else if (feedScroll.scrollY < lastFeedAutoScrollY - dp(8)) {
                 feedAutoScrollPaused = true
+            }
+        }
+        feedScroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (!feedAutoScrollPaused && (pickerHeightAnimator?.isRunning == true || pinFeedOnNextLayout)) {
+                pinFeedOnNextLayout = false
+                val child = feedScroll.getChildAt(0) ?: return@addOnLayoutChangeListener
+                val maxY = (child.bottom + feedScroll.paddingBottom - feedScroll.height).coerceAtLeast(0)
+                if (feedScroll.scrollY != maxY) {
+                    lastFeedAutoScrollY = maxY
+                    feedScroll.scrollTo(0, maxY)
+                }
             }
         }
         bottomColumn.addView(feedScroll)
@@ -863,11 +966,6 @@ class AssistOverlayActivity : AppCompatActivity() {
         return outerBase to rowBase
     }
 
-    private fun computeSessionPickerWidthPx(): Int {
-        val screenW = resources.displayMetrics.widthPixels
-        return (screenW * 0.47f).toInt().coerceIn(dp(190), dp(256))
-    }
-
     private fun buildSessionPickerCard(): LinearLayout {
         val (outerBase, rowBg) = resolvePickerSurfaceColors()
         val card = LinearLayout(this).apply {
@@ -875,56 +973,62 @@ class AssistOverlayActivity : AppCompatActivity() {
             visibility = View.GONE
             clipChildren = true
             clipToPadding = true
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            elevation = dp(10).toFloat()
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            elevation = dp(8).toFloat()
             background = GradientDrawable().apply {
-                setColor(Color.argb(250, Color.red(outerBase), Color.green(outerBase), Color.blue(outerBase)))
+                setColor(Color.argb(248, Color.red(outerBase), Color.green(outerBase), Color.blue(outerBase)))
                 cornerRadius = dp(22).toFloat()
                 setStroke(dp(1), pal.outlineVariant)
             }
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    val r = minOf(dpF(22f), view.height * 0.5f)
+                    outline.setRoundRect(0, 0, view.width, view.height, r)
+                }
+            }
+            clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(
-                computeSessionPickerWidthPx(), LinearLayout.LayoutParams.WRAP_CONTENT
+                LinearLayout.LayoutParams.MATCH_PARENT, 0
             ).apply {
-                gravity = Gravity.END
-                bottomMargin = dp(6)
+                bottomMargin = 0
             }
         }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(5), dp(0), dp(1), dp(6))
+            setPadding(dp(4), dp(0), dp(0), dp(6))
         }
         headerRow.addView(TextView(this).apply {
             text = "Чаты"
-            textSize = 12.5f
+            textSize = 13.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(pal.onSurface)
         })
         sessionPickerCountTv = TextView(this).apply {
             text = "0"
-            textSize = 10f
+            textSize = 10.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(pal.onSecondaryContainer)
-            setPadding(dp(6), dp(1), dp(6), dp(1))
+            setPadding(dp(7), dp(1), dp(7), dp(1))
             background = GradientDrawable().apply {
                 setColor(rowBg)
-                cornerRadius = dp(9).toFloat()
+                cornerRadius = dp(10).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(6) }
+            ).apply { marginStart = dp(7) }
         }
         headerRow.addView(sessionPickerCountTv)
         headerRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
         headerRow.addView(FrameLayout(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(rowBg) }
-            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
             contentDescription = "Закрыть список чатов"
             addView(ImageView(this@AssistOverlayActivity).apply {
                 setImageResource(R.drawable.ic_close)
                 setColorFilter(pal.onSurfaceVariant)
-                layoutParams = FrameLayout.LayoutParams(dp(13), dp(13), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER)
             })
             Md3eStyle.applySpringPress(this, 0.92f)
             setOnClickListener { closeSessionPicker(animate = true) }
@@ -933,23 +1037,23 @@ class AssistOverlayActivity : AppCompatActivity() {
 
         sessionPickerSearchClearTv = TextView(this).apply {
             text = "✕"
-            textSize = 11.5f
+            textSize = 12f
             gravity = Gravity.CENTER
             setTextColor(pal.onSurfaceVariant)
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
             setOnClickListener {
                 sessionPickerSearchEt.setText("")
             }
         }
         sessionPickerSearchEt = EditText(this).apply {
-            hint = "Поиск…"
-            textSize = 12f
+            hint = "Поиск по чатам…"
+            textSize = 12.5f
             setTextColor(pal.onSurface)
             setHintTextColor(pal.onSurfaceVariant)
             background = null
             isSingleLine = true
-            setPadding(dp(9), dp(2), dp(2), dp(2))
+            setPadding(dp(10), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -959,6 +1063,12 @@ class AssistOverlayActivity : AppCompatActivity() {
                     sessionPickerQuery = q
                     sessionPickerSearchClearTv.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                     renderSessionPickerList()
+                    if (isSessionPickerOpen) {
+                        val nextH = measurePickerTargetHeightPx()
+                        if (abs(nextH - targetPickerHeightPx) >= dp(4)) {
+                            animatePickerHeightTo(nextH, opening = true, durationMs = 150L)
+                        }
+                    }
                 }
             })
         }
@@ -973,7 +1083,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                 setStroke(dp(1), pal.outlineVariant)
             }
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(32)
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(34)
             ).apply { bottomMargin = dp(6) }
             addView(sessionPickerSearchEt)
             addView(sessionPickerSearchClearTv)
@@ -982,7 +1092,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
         sessionPickerScroll = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val capped = MeasureSpec.makeMeasureSpec(sessionPickerMaxHeightPx.coerceAtLeast(dp(96)), MeasureSpec.AT_MOST)
+                val capped = MeasureSpec.makeMeasureSpec(sessionPickerMaxHeightPx.coerceAtLeast(dp(72)), MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
             }
         }.apply {
@@ -1008,6 +1118,94 @@ class AssistOverlayActivity : AppCompatActivity() {
         return card
     }
 
+    private fun measurePickerTargetHeightPx(): Int {
+        val totalAvail = computeAvailableContentHeightPx()
+        sessionPickerMaxHeightPx = computePickerListMaxHeightPx(totalAvail)
+        val padH = if (::bottomColumn.isInitialized) bottomColumn.paddingLeft + bottomColumn.paddingRight else dp(24)
+        val colW = if (::bottomColumn.isInitialized && bottomColumn.width > padH) {
+            bottomColumn.width - padH
+        } else {
+            (resources.displayMetrics.widthPixels - dp(24)).coerceAtLeast(dp(200))
+        }
+        val overhead = dp(48) + (if (sessionPickerSearchWrap.visibility == View.VISIBLE) dp(38) else 0)
+        val hasMessages = ::feedList.isInitialized && feedList.childCount > 0
+        val minFeedH = when {
+            !hasMessages -> 0
+            currentImeLiftPx > 0 -> dp(84)
+            else -> dp(126)
+        }
+        val maxCardH = (sessionPickerMaxHeightPx + overhead)
+            .coerceAtMost((totalAvail - minFeedH).coerceAtLeast(dp(96)))
+        val wSpec = View.MeasureSpec.makeMeasureSpec(colW, View.MeasureSpec.EXACTLY)
+        val hSpec = View.MeasureSpec.makeMeasureSpec(maxCardH, View.MeasureSpec.AT_MOST)
+        sessionPickerCard.measure(wSpec, hSpec)
+        return sessionPickerCard.measuredHeight.coerceIn(dp(64), maxCardH)
+    }
+
+    private fun animatePickerHeightTo(targetH: Int, opening: Boolean, durationMs: Long = 250L) {
+        pickerHeightAnimator?.cancel()
+        pickerHeightAnimator = null
+        val lp = sessionPickerCard.layoutParams as? LinearLayout.LayoutParams ?: return
+        val startH = if (sessionPickerCard.visibility == View.VISIBLE) currentPickerHeightPx else 0
+        targetPickerHeightPx = targetH
+        sessionPickerCard.visibility = View.VISIBLE
+        if (startH == targetH && opening) {
+            sessionPickerCard.alpha = 1f
+            lp.height = targetH
+            lp.bottomMargin = dp(6)
+            sessionPickerCard.layoutParams = lp
+            applyFeedMaxHeightForPicker(targetH + dp(6))
+            return
+        }
+        val denom = (if (opening) targetH else startH).coerceAtLeast(1).toFloat()
+        val anim = android.animation.ValueAnimator.ofInt(startH, targetH).apply {
+            duration = durationMs
+            interpolator = if (opening) DecelerateInterpolator(2.3f) else DecelerateInterpolator(1.9f)
+            addUpdateListener { va ->
+                val h = va.animatedValue as Int
+                currentPickerHeightPx = h
+                val frac = (h / denom).coerceIn(0f, 1f)
+                lp.height = h
+                lp.bottomMargin = (dp(6) * frac).toInt()
+                sessionPickerCard.layoutParams = lp
+                sessionPickerCard.alpha = if (opening) (frac * 1.45f).coerceIn(0f, 1f) else (frac * 1.25f).coerceIn(0f, 1f)
+                val occupied = if (h > 0) h + lp.bottomMargin else 0
+                applyFeedMaxHeightForPicker(occupied)
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var canceled = false
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    canceled = true
+                }
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (pickerHeightAnimator === animation) pickerHeightAnimator = null
+                    if (canceled) return
+                    if (!opening && !isSessionPickerOpen) {
+                        currentPickerHeightPx = 0
+                        targetPickerHeightPx = 0
+                        lp.height = 0
+                        lp.bottomMargin = 0
+                        sessionPickerCard.layoutParams = lp
+                        sessionPickerCard.visibility = View.GONE
+                        sessionPickerCard.alpha = 1f
+                        pinFeedOnNextLayout = true
+                        applyFeedMaxHeightForPicker(0)
+                    } else if (isSessionPickerOpen) {
+                        currentPickerHeightPx = targetH
+                        lp.height = targetH
+                        lp.bottomMargin = dp(6)
+                        sessionPickerCard.layoutParams = lp
+                        sessionPickerCard.alpha = 1f
+                        pinFeedOnNextLayout = true
+                        applyFeedMaxHeightForPicker(targetH + dp(6))
+                    }
+                }
+            })
+        }
+        pickerHeightAnimator = anim
+        anim.start()
+    }
+
     private fun clearPickerDotAnimators() {
         for (anim in pickerDotAnimators) {
             anim.cancel()
@@ -1027,30 +1225,19 @@ class AssistOverlayActivity : AppCompatActivity() {
         if (isDismissing) return
         if (isLassoActive) setLassoMode(false)
         hideKeyboard()
-        updateFeedMaxHeight()
         isSessionPickerOpen = true
         sessionPickerQuery = ""
-        sessionPickerSearchEt.setText("")
+        if (sessionPickerSearchEt.text?.isNotEmpty() == true) {
+            sessionPickerSearchEt.setText("")
+        }
         sessionPickerSearchClearTv.visibility = View.GONE
         renderSessionPickerList()
-        feedScroll.visibility = View.GONE
-        sessionPickerCard.animate().cancel()
-        sessionPickerCard.visibility = View.VISIBLE
-        sessionPickerCard.pivotX = (sessionPickerCard.width.takeIf { it > 0 } ?: computeSessionPickerWidthPx()).toFloat()
-        sessionPickerCard.pivotY = (sessionPickerCard.height.takeIf { it > 0 } ?: sessionPickerMaxHeightPx).toFloat()
-        sessionPickerCard.alpha = 0f
-        sessionPickerCard.scaleX = 0.92f
-        sessionPickerCard.scaleY = 0.92f
-        sessionPickerCard.translationY = dpF(10f)
-        sessionPickerCard.animate()
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .translationY(0f)
-            .setDuration(190L)
-            .setInterpolator(DecelerateInterpolator(2.1f))
-            .start()
-        sessionPickerScroll.post { sessionPickerScroll.scrollTo(0, 0) }
+        if (feedList.childCount > 0 && feedScroll.visibility != View.VISIBLE) {
+            feedScroll.visibility = View.VISIBLE
+        }
+        val targetH = measurePickerTargetHeightPx()
+        sessionPickerScroll.scrollTo(0, 0)
+        animatePickerHeightTo(targetH, opening = true, durationMs = 250L)
         updateChatsChipUi(animateActions = false)
     }
 
@@ -1071,36 +1258,47 @@ class AssistOverlayActivity : AppCompatActivity() {
             sessionPickerSearchEt.setText("")
         }
         sessionPickerSearchClearTv.visibility = View.GONE
-        sessionPickerCard.animate().cancel()
-        if (animate && wasOpen && sessionPickerCard.visibility == View.VISIBLE) {
-            sessionPickerCard.pivotX = (sessionPickerCard.width.takeIf { it > 0 } ?: computeSessionPickerWidthPx()).toFloat()
-            sessionPickerCard.pivotY = (sessionPickerCard.height.takeIf { it > 0 } ?: sessionPickerMaxHeightPx).toFloat()
-            sessionPickerCard.animate()
-                .alpha(0f)
-                .scaleX(0.94f)
-                .scaleY(0.94f)
-                .translationY(dpF(10f))
-                .setDuration(130L)
-                .withEndAction {
-                    if (!isSessionPickerOpen) {
-                        sessionPickerCard.visibility = View.GONE
-                        sessionPickerCard.alpha = 1f
-                        sessionPickerCard.scaleX = 1f
-                        sessionPickerCard.scaleY = 1f
-                        sessionPickerCard.translationY = 0f
-                        if (feedList.childCount > 0) feedScroll.visibility = View.VISIBLE
-                    }
-                }
-                .start()
+        if (animate && wasOpen && sessionPickerCard.visibility == View.VISIBLE && currentPickerHeightPx > 0) {
+            animatePickerHeightTo(0, opening = false, durationMs = 210L)
         } else {
+            pickerHeightAnimator?.cancel()
+            pickerHeightAnimator = null
+            currentPickerHeightPx = 0
+            targetPickerHeightPx = 0
+            (sessionPickerCard.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = 0
+                lp.bottomMargin = 0
+                sessionPickerCard.layoutParams = lp
+            }
             sessionPickerCard.visibility = View.GONE
             sessionPickerCard.alpha = 1f
-            sessionPickerCard.scaleX = 1f
-            sessionPickerCard.scaleY = 1f
-            sessionPickerCard.translationY = 0f
-            if (feedList.childCount > 0) feedScroll.visibility = View.VISIBLE
+            applyFeedMaxHeightForPicker(0)
+        }
+        if (feedList.childCount > 0 && feedScroll.visibility != View.VISIBLE) {
+            feedScroll.visibility = View.VISIBLE
         }
         updateChatsChipUi(animateActions = false)
+    }
+
+    private fun updatePickerSelectionHighlights(selectedSid: String?) {
+        val (_, rowBg) = resolvePickerSurfaceColors()
+        for (ref in pickerRowRefs) {
+            val isSel = ref.sessionId == selectedSid
+            ref.row.background = Md3eStyle.segmentedDrawable(
+                bgColor = if (isSel) pal.secondaryContainer else rowBg,
+                index = ref.index,
+                count = ref.count,
+                density = density,
+                outerDp = 16f,
+                innerDp = 5f,
+                strokeColor = if (isSel) pal.primary else null
+            )
+            if (!ref.isPinned && ref.iconView is ImageView) {
+                ref.iconView.setColorFilter(if (isSel) pal.primary else pal.onSurfaceVariant)
+            }
+            ref.titleTv.typeface = Typeface.create("sans-serif-medium", if (isSel) Typeface.BOLD else Typeface.NORMAL)
+            ref.titleTv.setTextColor(if (isSel) pal.onSecondaryContainer else pal.onSurface)
+        }
     }
 
     private fun findSessionSearchSnippet(session: ChatSession, queryLow: String): String? {
@@ -1116,6 +1314,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private fun renderSessionPickerList() {
         clearPickerDotAnimators()
+        pickerRowRefs.clear()
         sessionPickerList.removeAllViews()
         val (_, rowBg) = resolvePickerSurfaceColors()
         val allSessions = ChatHistoryStore.getAllSessions(this)
@@ -1171,7 +1370,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(9), dp(7), dp(9), dp(7))
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
                     background = Md3eStyle.segmentedDrawable(
                         bgColor = if (isSelected) pal.secondaryContainer else rowBg,
                         index = idx,
@@ -1186,7 +1385,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     ).apply {
                         bottomMargin = if (idx < size - 1) dp(3) else dp(bottomSpaceDp)
                     }
-                    Md3eStyle.applySpringPress(this, 0.97f)
+                    Md3eStyle.applySpringPress(this, 0.975f)
                     setOnClickListener {
                         if (s.id == overlaySessionId) {
                             closeSessionPicker(animate = true)
@@ -1197,36 +1396,38 @@ class AssistOverlayActivity : AppCompatActivity() {
                     }
                 }
 
-                if (s.isPinned) {
-                    row.addView(Md3eHeartIconView(this, pal, filled = true, sizeDp = 14, tintColor = pal.primary).apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(7) }
-                    })
+                val iconView: View = if (s.isPinned) {
+                    Md3eHeartIconView(this, pal, filled = true, sizeDp = 16, tintColor = pal.primary).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(9) }
+                    }
                 } else {
-                    row.addView(ImageView(this).apply {
+                    ImageView(this).apply {
                         setImageResource(R.drawable.ic_chat)
                         setColorFilter(if (isSelected) pal.primary else pal.onSurfaceVariant)
-                        layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(7) }
-                    })
+                        layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(9) }
+                    }
                 }
+                row.addView(iconView)
 
                 val textCol = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginEnd = if (isLive) dp(6) else 0
+                        marginEnd = if (isLive) dp(8) else 0
                     }
                 }
-                textCol.addView(TextView(this).apply {
+                val titleTv = TextView(this).apply {
                     text = s.title.ifBlank { "Новый чат" }
-                    textSize = 12.2f
+                    textSize = 13f
                     typeface = Typeface.create("sans-serif-medium", if (isSelected) Typeface.BOLD else Typeface.NORMAL)
                     setTextColor(if (isSelected) pal.onSecondaryContainer else pal.onSurface)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                })
+                }
+                textCol.addView(titleTv)
                 val userCount = s.messages.count { it.role == "user" }
                 textCol.addView(TextView(this).apply {
                     text = snippet ?: "${pickerTimeFmt.format(Date(s.updatedAt))} • $userCount сообщ."
-                    textSize = 9.8f
+                    textSize = 10.6f
                     setTextColor(if (snippet != null) pal.primary else pal.onSurfaceVariant)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -1234,13 +1435,17 @@ class AssistOverlayActivity : AppCompatActivity() {
                 row.addView(textCol)
 
                 if (isLive) {
+                    val liveWrap = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
                     val dot = View(this).apply {
                         contentDescription = "Идёт генерация"
                         background = GradientDrawable().apply {
                             shape = GradientDrawable.OVAL
                             setColor(pal.primary)
                         }
-                        layoutParams = LinearLayout.LayoutParams(dp(7), dp(7))
+                        layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(4) }
                     }
                     val pulse = android.animation.ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.25f).apply {
                         duration = 650L
@@ -1249,9 +1454,17 @@ class AssistOverlayActivity : AppCompatActivity() {
                         start()
                     }
                     pickerDotAnimators.add(pulse)
-                    row.addView(dot)
+                    liveWrap.addView(dot)
+                    liveWrap.addView(TextView(this).apply {
+                        text = "идёт"
+                        textSize = 10.5f
+                        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                        setTextColor(pal.primary)
+                    })
+                    row.addView(liveWrap)
                 }
 
+                pickerRowRefs.add(PickerRowRef(s.id, s.isPinned, row, idx, size, iconView, titleTv))
                 sessionPickerList.addView(row)
             }
         }
@@ -1326,7 +1539,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private fun showFeed() {
         updateFeedMaxHeight()
-        if (!isSessionPickerOpen && feedScroll.visibility != View.VISIBLE) {
+        if (feedScroll.visibility != View.VISIBLE) {
             feedScroll.visibility = View.VISIBLE
         }
         updateChatsChipUi(animateActions = true)
@@ -1811,6 +2024,9 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private fun runOverlayChat(prompt: String, atts: List<ChatAttachment>) {
         switchAnimGen++
+        feedScroll.animate().cancel()
+        feedScroll.alpha = 1f
+        feedScroll.translationX = 0f
         activeChatJob?.cancel()
         activeReveal?.cancel()
         handedOffToMain = false
@@ -2005,6 +2221,11 @@ class AssistOverlayActivity : AppCompatActivity() {
         handedOffToMain = keepStreamAlive
         switchAnimGen++
         minimizedToBackground = !keepStreamAlive && streamRunningNow
+        pickerHeightAnimator?.cancel()
+        pickerHeightAnimator = null
+        feedScroll.animate().cancel()
+        feedScroll.alpha = 1f
+        feedScroll.translationX = 0f
         hideKeyboard()
         if (isSessionPickerOpen) closeSessionPicker(animate = false)
         activeChatJob?.cancel()
@@ -2067,6 +2288,9 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         switchAnimGen++
+        pickerHeightAnimator?.cancel()
+        pickerHeightAnimator = null
+        feedScroll.animate().cancel()
         clearPickerDotAnimators()
         activeChatJob?.cancel()
         activeReveal?.cancel()
