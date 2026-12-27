@@ -22,8 +22,18 @@ class AgentSession {
     @Volatile var phase: AgentSessionPhase = AgentSessionPhase.IDLE
         private set
 
+    @Volatile var taskGeneration: Long = 0L
     var lastTypedText: String = ""
+    var lastTypedOriginalText: String = ""
+    var lastTypedResultText: String = ""
     var lastTypedTargetY: Int = 0
+    var taskStartMs: Long = 0L
+    val seenDownloadFiles = HashSet<String>()
+    var prevBrowserTabCount: Int = -1
+    var taskApiCalls: Int = 0
+    @Volatile var pendingApprovalPkg: String = ""
+    @Volatile var pendingApprovalHeader: String = ""
+    @Volatile var pendingApprovalDraft: String = ""
     var hasSentMessageInTask: Boolean = false
     var blockedPrematureDoneCount: Int = 0
     var lastActionSig: String = ""
@@ -70,14 +80,24 @@ class AgentSession {
         phase = next
     }
 
-    fun beginNewTask(incomingReply: String?) {
+    fun beginNewTask(incomingReply: String?): Long {
+        val nextGen = ++taskGeneration
         currentIncomingReply = incomingReply ?: ""
         hasCompletedWaitReply = !incomingReply.isNullOrBlank()
         if (incomingReply == null) {
             hasSentMessageInTask = false
             blockedPrematureDoneCount = 0
             lastTypedText = ""
+            lastTypedOriginalText = ""
+            lastTypedResultText = ""
             lastTypedTargetY = 0
+            taskStartMs = System.currentTimeMillis()
+            seenDownloadFiles.clear()
+            prevBrowserTabCount = -1
+            taskApiCalls = 0
+            pendingApprovalPkg = ""
+            pendingApprovalHeader = ""
+            pendingApprovalDraft = ""
             agentTargetPackage = ""
             totalApiRequestsInTask = 0
             waitUserSkipRequested = false
@@ -105,6 +125,7 @@ class AgentSession {
             lastScreenDumpMs = 0L
         }
         phase = AgentSessionPhase.RUNNING
+        return nextGen
     }
 
     fun resetLoopCounters() {
@@ -130,10 +151,19 @@ class AgentSession {
 
     fun onGoalEditedWhilePaused() {
         blockedPrematureDoneCount = 0
+        hasSentMessageInTask = false
+        hasCompletedWaitReply = false
+        openedNotificationsInGoal = false
         lastActionSig = ""
         repeatCount = 0
         goalEditedWhilePaused = true
         lastTypedText = ""
+        lastTypedOriginalText = ""
+        lastTypedResultText = ""
+        lastTypedTargetY = 0
+        pendingApprovalPkg = ""
+        pendingApprovalHeader = ""
+        pendingApprovalDraft = ""
         forceNextVision = true
         consecutiveNoEffectSteps = 0
         consecutiveGameWaits = 0
@@ -180,8 +210,23 @@ class AgentSession {
         phase = AgentSessionPhase.WAITING_FOR_REPLY
     }
 
+    fun markCompleted() {
+        phase = AgentSessionPhase.IDLE
+        pendingApprovalPkg = ""
+        pendingApprovalHeader = ""
+        pendingApprovalDraft = ""
+        uiUpdateSignal?.complete(Unit)
+        uiUpdateSignal = null
+        activeApiPauseCancelFlag = null
+        activeApiJob = null
+    }
+
     fun markStopped() {
+        taskGeneration++
         phase = AgentSessionPhase.STOPPED
+        pendingApprovalPkg = ""
+        pendingApprovalHeader = ""
+        pendingApprovalDraft = ""
         uiUpdateSignal?.complete(Unit)
         uiUpdateSignal = null
         activeApiPauseCancelFlag = null

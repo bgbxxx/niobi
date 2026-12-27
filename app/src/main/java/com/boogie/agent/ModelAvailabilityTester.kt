@@ -57,11 +57,11 @@ object ModelAvailabilityTester {
         fun isCancelled(): Boolean = cancelled.get()
 
         fun track(call: Call) {
-            if (cancelled.get()) {
-                try { call.cancel() } catch (_: Exception) {}
-                return
-            }
             activeCalls.add(call)
+            if (cancelled.get()) {
+                activeCalls.remove(call)
+                try { call.cancel() } catch (_: Exception) {}
+            }
         }
 
         fun untrack(call: Call) {
@@ -157,11 +157,7 @@ object ModelAvailabilityTester {
             (MultiProviderAdapter.visionDisabledKeys["$provScope|$k"] ?: 0L) > nowMs
         }
 
-        val cachedProbe = probeCache[cKey]?.takeIf { nowMs - it.checkedAtMs <= PROBE_CACHE_TTL_MS }
-        if (cachedProbe != null && (nowMs - cachedProbe.checkedAtMs <= 30_000L || cachedProbe.state == ModelHealthState.OK && !modelBlocked && !allKeysProvBlocked && !modelOverloaded && !allKeysRateLimited)) {
-            return cachedProbe.copy(noVision = allKeysNoVision || cachedProbe.noVision)
-        }
-
+        val cachedProbe = probeCache[cKey]?.takeIf { nowMs - it.checkedAtMs in 0L..PROBE_CACHE_TTL_MS }
         if (allKeysProvBlocked) {
             return ModelHealthInfo(
                 state = ModelHealthState.UNAVAILABLE,
@@ -179,6 +175,12 @@ object ModelAvailabilityTester {
                 isFromPassive = true,
                 noVision = allKeysNoVision
             )
+        }
+        if (cachedProbe != null && cachedProbe.state == ModelHealthState.OK && !modelOverloaded && !allKeysRateLimited) {
+            return cachedProbe.copy(noVision = allKeysNoVision || cachedProbe.noVision)
+        }
+        if (cachedProbe != null && cachedProbe.state != ModelHealthState.OK && nowMs - cachedProbe.checkedAtMs <= 30_000L) {
+            return cachedProbe.copy(noVision = allKeysNoVision || cachedProbe.noVision)
         }
         if (cachedProbe != null && cachedProbe.state != ModelHealthState.OK) {
             return cachedProbe.copy(noVision = allKeysNoVision || cachedProbe.noVision)
@@ -302,6 +304,7 @@ object ModelAvailabilityTester {
         val concurrency = if (provider == AiProvider.GEMINI) 1 else 2
         val total = models.size
         val doneCount = AtomicInteger(0)
+        val checkedInBatch = ConcurrentHashMap.newKeySet<String>()
         val abortedMsg = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val executor = Executors.newFixedThreadPool(concurrency) { r ->
             Thread(r, "NiobiModelProbe").apply { isDaemon = true }
@@ -314,17 +317,14 @@ object ModelAvailabilityTester {
                         if (handle.isCancelled() || abortedMsg.get() != null) return@submit
                         val res = probeOneModel(provider, provScope, baseUrl, keys, m, handle)
                         if (handle.isCancelled()) return@submit
+                        checkedInBatch.add(m)
                         storeProbeResult(provider, provScope, m, res.info)
                         if (res.abortEndpoint && abortedMsg.compareAndSet(null, res.abortReason)) {
-                            // Помечаем остальные непроверенные модели этого же шлюза, если они были без кэша
                             val abortInfo = res.info.copy(checkedAtMs = System.currentTimeMillis())
                             for (other in models) {
-                                if (other != m) {
+                                if (other != m && other !in checkedInBatch) {
                                     val ck = cacheKey(provScope, other)
-                                    val prev = probeCache[ck]
-                                    if (prev == null || System.currentTimeMillis() - prev.checkedAtMs > 5_000L) {
-                                        probeCache[ck] = abortInfo
-                                    }
+                                    probeCache[ck] = abortInfo
                                 }
                             }
                         }
@@ -335,7 +335,21 @@ object ModelAvailabilityTester {
                     }
                 }
                 for (f in futures) {
-                    try { f.get() } catch (_: Exception) {}
+                    if (handle.isCancelled() || abortedMsg.get() != null) {
+                        f.cancel(true)
+                        continue
+                    }
+                    try {
+                        while (!f.isDone && !handle.isCancelled() && abortedMsg.get() == null) {
+                            try {
+                                f.get(150L, TimeUnit.MILLISECONDS)
+                            } catch (_: java.util.concurrent.TimeoutException) {
+                            }
+                        }
+                        if (handle.isCancelled() || abortedMsg.get() != null) {
+                            f.cancel(true)
+                        }
+                    } catch (_: Exception) {}
                 }
             } finally {
                 executor.shutdownNow()
@@ -354,11 +368,32 @@ object ModelAvailabilityTester {
         if (info.state == ModelHealthState.OK) {
             if (provider == AiProvider.GEMINI) {
                 GeminiApiClient.overloadedUntilMs.remove(model)
-                GeminiApiClient.modelBlockedUntilMs.remove("gemini|$model")
+                GeminiApiClient.unblockModel("gemini|$model")
             } else {
                 GeminiApiClient.overloadedUntilMs.remove(ck)
-                GeminiApiClient.modelBlockedUntilMs.remove(ck)
+                GeminiApiClient.unblockModel(ck)
             }
+        }
+    }
+
+    private fun readProbeBodyLimited(resp: okhttp3.Response, maxBytes: Int = 32_000): String {
+        val body = resp.body ?: return ""
+        return try {
+            val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+            val baos = java.io.ByteArrayOutputStream(minOf(maxBytes, 8192))
+            val buf = ByteArray(4096)
+            var total = 0
+            body.byteStream().use { inp ->
+                while (total < maxBytes) {
+                    val n = inp.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    total += n
+                }
+            }
+            baos.toString(charset.name())
+        } catch (_: Exception) {
+            ""
         }
     }
 
@@ -492,12 +527,51 @@ object ModelAvailabilityTester {
                 call.execute().use { resp ->
                     val dur = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                     val code = resp.code
-                    val errBody = if (resp.isSuccessful) "" else resp.body?.string().orEmpty()
+                    val respBody = readProbeBodyLimited(resp, 32_000)
+                    val errBody = if (resp.isSuccessful) "" else respBody
                     val now = System.currentTimeMillis()
                     val noVision = provider != AiProvider.GEMINI &&
                         (MultiProviderAdapter.visionDisabledKeys["$provScope|$apiKey"] ?: 0L) > now
 
                     if (resp.isSuccessful) {
+                        val lowOk = respBody.lowercase()
+                        val badReason = when {
+                            respBody.isBlank() -> "200: пустой ответ"
+                            lowOk.contains("<html") || lowOk.contains("<!doctype html") -> "200: HTML вместо JSON"
+                            else -> try {
+                                val root = JSONObject(respBody)
+                                val errObj = root.opt("error")
+                                when {
+                                    errObj != null && errObj != JSONObject.NULL -> {
+                                        val es = summarizeErr(respBody)
+                                        if (es.isNotEmpty()) "200: ${es.take(36)}" else "200: JSON-ошибка"
+                                    }
+                                    provider.protocol == ApiProtocol.GEMINI &&
+                                        (root.optJSONArray("candidates")?.length() ?: 0) == 0 -> "200: нет candidates"
+                                    provider.protocol == ApiProtocol.OPENAI &&
+                                        (root.optJSONArray("choices")?.length() ?: 0) == 0 -> "200: нет choices"
+                                    provider.protocol == ApiProtocol.ANTHROPIC &&
+                                        (root.optJSONArray("content")?.length() ?: 0) == 0 &&
+                                        root.optString("type", "") != "message" -> "200: нет content"
+                                    else -> ""
+                                }
+                            } catch (_: Exception) {
+                                "200: не JSON"
+                            }
+                        }
+                        if (badReason.isNotEmpty()) {
+                            return SingleProbeResult(
+                                ModelHealthInfo(
+                                    state = ModelHealthState.UNAVAILABLE,
+                                    latencyMs = dur,
+                                    httpCode = code,
+                                    detail = badReason,
+                                    checkedAtMs = now,
+                                    isFromPassive = false,
+                                    noVision = noVision
+                                )
+                            )
+                        }
                         return SingleProbeResult(
                             ModelHealthInfo(
                                 state = ModelHealthState.OK,

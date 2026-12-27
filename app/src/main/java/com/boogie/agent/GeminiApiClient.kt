@@ -126,7 +126,6 @@ class GeminiApiClient(private val prefs: PrefsManager) {
             if (blockCacheLoaded) return
             synchronized(blockCacheLock) {
                 if (blockCacheLoaded) return
-                blockCacheLoaded = true
                 try {
                     val raw = ctx.getSharedPreferences(BLOCK_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
                         .getString(KEY_BLOCK_JSON, "") ?: ""
@@ -142,6 +141,7 @@ class GeminiApiClient(private val prefs: PrefsManager) {
                             }
                         }
                     }
+                    blockCacheLoaded = true
                 } catch (_: Exception) {}
             }
         }
@@ -231,7 +231,8 @@ class GeminiApiClient(private val prefs: PrefsManager) {
         isGroupChat: Boolean = false,
         hasBlindListRows: Boolean = false,
         noEffectCount: Int = 0,
-        lastStepFeedback: String = ""
+        lastStepFeedback: String = "",
+        shouldApplySideEffects: () -> Boolean = { true }
     ): Result<List<AgentAction>> = withContext(Dispatchers.IO) {
         cancelRequested = false
         val allProviders = prefs.getProviderCandidateOrder()
@@ -419,7 +420,17 @@ $chatStyleRule
                     if (extRes.isSuccess) {
                         val rawText = extRes.getOrThrow()
                         try {
-                            return@withContext Result.success(parseAndApplyAgentResponse(rawText))
+                            val parsed = parseAgentResponse(rawText)
+                            if (parsed.actions.isEmpty()) {
+                                clearStickyModel("agent", AiProvider.CUSTOM, ep.id)
+                                AgentState.addDetailedOnly("[API] Пустой список steps от ${ep.name}")
+                                lastError = Exception("Пустой список шагов от ${ep.name}")
+                                continue
+                            }
+                            if (!cancelRequested && isActive && shouldApplySideEffects()) {
+                                applyAgentSideEffects(parsed)
+                            }
+                            return@withContext Result.success(parsed.actions)
                         } catch (je: Exception) {
                             clearStickyModel("agent", AiProvider.CUSTOM, ep.id)
                             AgentState.addDetailedOnly("[API] JSON parse err (${ep.name}): ${je.message}")
@@ -454,7 +465,17 @@ $chatStyleRule
                 if (extRes.isSuccess) {
                     val rawText = extRes.getOrThrow()
                     try {
-                        return@withContext Result.success(parseAndApplyAgentResponse(rawText))
+                        val parsed = parseAgentResponse(rawText)
+                        if (parsed.actions.isEmpty()) {
+                            clearStickyModel("agent", provider)
+                            AgentState.addDetailedOnly("[API] Пустой список steps от ${provider.shortName}")
+                            lastError = Exception("Пустой список шагов от ${provider.shortName}")
+                            continue
+                        }
+                        if (!cancelRequested && isActive && shouldApplySideEffects()) {
+                            applyAgentSideEffects(parsed)
+                        }
+                        return@withContext Result.success(parsed.actions)
                     } catch (je: Exception) {
                         clearStickyModel("agent", provider)
                         AgentState.addDetailedOnly("[API] JSON parse err (${provider.shortName}): ${je.message}")
@@ -698,7 +719,7 @@ $chatStyleRule
                         if (response.code == 429) {
                             if (bodyStr.contains("limit: 0", ignoreCase = true)) {
                                 lastError = Exception("HTTP 429 ($model, limit: 0)")
-                                AgentState.addDetailedOnly("[API] <- HTTP 429 (${durMs}ms) ; $model ; FreeTier limit: 0 — пропускаю модель на 10 мин")
+                                AgentState.addDetailedOnly("[API] <- HTTP 429 (${durMs}ms) ; $model ; FreeTier limit: 0 — пропускаю модель на ${ZERO_LIMIT_COOLDOWN_MS / 3_600_000L} ч")
                                 overloadedUntilMs[model] = System.currentTimeMillis() + ZERO_LIMIT_COOLDOWN_MS
                                 markModelBlocked("gemini|$model", ZERO_LIMIT_COOLDOWN_MS)
                                 modelZeroLimit = true
@@ -778,13 +799,22 @@ $chatStyleRule
                             return@use
                         }
 
-                        val parsedActions = parseAndApplyAgentResponse(textResponse)
+                        val parsedResp = parseAgentResponse(textResponse)
+                        if (parsedResp.actions.isEmpty()) {
+                            lastError = Exception("Пустой список шагов от $model")
+                            AgentState.addDetailedOnly("[API] <- HTTP 200 пустой steps ; $model")
+                            overloadErrors++
+                            return@use
+                        }
+                        if (!cancelRequested && isActive && shouldApplySideEffects()) {
+                            applyAgentSideEffects(parsedResp)
+                        }
                         unblockModel("gemini|$model")
                         recordStickyModel("agent", prefs, AiProvider.GEMINI, "", model, visionCapable = true)
                         ModelAvailabilityTester.recordPassiveOk("gemini", model, durMs)
                         ProviderStatsStore.recordSuccess("Gemini", effectiveModel, durMs, isFallback = !model.equals(primaryGeminiModel, ignoreCase = true))
                         AgentState.lastUsedModel = "Gemini/$effectiveModel"
-                        return@withContext Result.success(parsedActions)
+                        return@withContext Result.success(parsedResp.actions)
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException || cancelRequested || !isActive) {
@@ -889,21 +919,30 @@ $chatStyleRule
         Result.failure(lastError)
     }
 
-    private fun parseAndApplyAgentResponse(textResponse: String): List<AgentAction> {
-        val parsed = parseJsonSafely(textResponse)
-        val batchThought = parsed.optString("thought", "")
-        val scratch = parsed.optString("scratchpad", "").trim()
-        if (scratch.isNotEmpty()) {
-            AgentState.appendScratchpad(scratch)
-            AgentState.addDetailedOnly("[SCRATCHPAD] $scratch")
+    private data class ParsedAgentResponse(
+        val actions: List<AgentAction>,
+        val scratchpad: String,
+        val memoryUpdate: String
+    )
+
+    private fun applyAgentSideEffects(parsed: ParsedAgentResponse) {
+        if (parsed.scratchpad.isNotEmpty()) {
+            AgentState.appendScratchpad(parsed.scratchpad)
+            AgentState.addDetailedOnly("[SCRATCHPAD] ${parsed.scratchpad}")
         }
-        val memOp = parsed.optString("memory_update", "").trim()
-        if (memOp.isNotEmpty()) {
-            val applied = prefs.applyMemoryUpdate(memOp)
+        if (parsed.memoryUpdate.isNotEmpty()) {
+            val applied = prefs.applyMemoryUpdate(parsed.memoryUpdate)
             if (applied.isNotEmpty()) {
                 AgentState.addLog("Память: $applied")
             }
         }
+    }
+
+    private fun parseAgentResponse(textResponse: String): ParsedAgentResponse {
+        val parsed = parseJsonSafely(textResponse)
+        val batchThought = parsed.optString("thought", "")
+        val scratch = parsed.optString("scratchpad", "").trim()
+        val memOp = parsed.optString("memory_update", "").trim()
         val stepsArr = parsed.optJSONArray("steps")
         val actionsList = mutableListOf<AgentAction>()
         if (stepsArr != null && stepsArr.length() > 0) {
@@ -953,7 +992,47 @@ $chatStyleRule
                 )
             )
         }
-        return actionsList
+        return ParsedAgentResponse(actionsList, scratch, memOp)
+    }
+
+    private fun stripTrailingCommasOutsideStrings(input: String): String {
+        val out = StringBuilder(input.length)
+        var inString = false
+        var escaped = false
+        var i = 0
+        val n = input.length
+        while (i < n) {
+            val c = input[i]
+            if (inString) {
+                out.append(c)
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+                i++
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                out.append(c)
+                i++
+                continue
+            }
+            if (c == ',') {
+                var j = i + 1
+                while (j < n && input[j].isWhitespace()) j++
+                if (j < n && (input[j] == '}' || input[j] == ']')) {
+                    i++
+                    continue
+                }
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
     }
 
     private fun parseJsonSafely(raw: String): JSONObject {
@@ -969,11 +1048,19 @@ $chatStyleRule
             return JSONObject(slice)
         } catch (_: Exception) {
         }
-        val repaired = slice
-            .replace(Regex("(\"action\"\\s*:\\s*\"[a-z_]+\")\\s*:\\s*(\"[A-Za-z0-9_]+\"\\s*:)"), "\$1, \$2")
-            .replace(Regex("(\"action\"\\s*:\\s*\"[a-z_]+\")\\s*:\\s*(?:\"[^\"]*\"|true|false|null|\\d+)"), "\$1")
-            .replace(Regex("([,{])\\s*[^\"{}\\[\\]\\s][^\"{}\\[\\]]*?(\\s*\"[A-Za-z0-9_]+\"\\s*:)"), "\$1\n\$2")
-            .replace(Regex(",\\s*([}\\]])"), "\$1")
+        try {
+            val noTrailing = stripTrailingCommasOutsideStrings(slice)
+            val obj = JSONObject(noTrailing)
+            AgentState.addDetailedOnly("[API] JSON восстановлен (trailing commas)")
+            return obj
+        } catch (_: Exception) {
+        }
+        val repaired = stripTrailingCommasOutsideStrings(
+            slice
+                .replace(Regex("(\"action\"\\s*:\\s*\"[a-z_]+\")\\s*:\\s*(\"[A-Za-z0-9_]+\"\\s*:)"), "\$1, \$2")
+                .replace(Regex("(\"action\"\\s*:\\s*\"[a-z_]+\")\\s*:\\s*(?:\"[^\"]*\"|true|false|null|\\d+)"), "\$1")
+                .replace(Regex("([,{])\\s*[^\"{}\\[\\]\\s][^\"{}\\[\\]]*?(\\s*\"[A-Za-z0-9_]+\"\\s*:)"), "\$1\n\$2")
+        )
         val obj = JSONObject(repaired)
         AgentState.addDetailedOnly("[API] JSON восстановлен санитайзером")
         return obj

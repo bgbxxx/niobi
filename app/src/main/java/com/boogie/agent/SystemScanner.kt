@@ -11,8 +11,8 @@ import java.util.Locale
 import java.util.TimeZone
 
 object SystemScanner {
-    @Volatile private var cachedAppsRaw: String? = null
-    @Volatile private var cachedAppsMap: Map<String, String> = emptyMap()
+    private data class AppsCacheSnapshot(val raw: String, val map: Map<String, String>)
+    @Volatile private var appsCache: AppsCacheSnapshot? = null
 
     fun scanAndSave(context: Context, prefs: PrefsManager): String {
         val pm = context.packageManager
@@ -59,8 +59,7 @@ object SystemScanner {
 
         val rawJson = jsonMap.toString()
         prefs.cachedAppsJson = rawJson
-        cachedAppsRaw = rawJson
-        cachedAppsMap = appsMap.toMap()
+        appsCache = AppsCacheSnapshot(rawJson, appsMap.toMap())
         prefs.systemProfileSummary = sysSummary
         prefs.isSystemScanned = true
 
@@ -83,8 +82,9 @@ object SystemScanner {
         if (q.isEmpty()) return null
         val raw = prefs.cachedAppsJson
         if (raw.isEmpty()) return null
-        val map = if (raw == cachedAppsRaw) {
-            cachedAppsMap
+        val snap = appsCache
+        val map = if (snap != null && snap.raw == raw) {
+            snap.map
         } else {
             val parsed = try {
                 val obj = JSONObject(raw)
@@ -98,8 +98,7 @@ object SystemScanner {
             } catch (_: Exception) {
                 emptyMap()
             }
-            cachedAppsRaw = raw
-            cachedAppsMap = parsed
+            appsCache = AppsCacheSnapshot(raw, parsed)
             parsed
         }
         map[q]?.takeIf { it.isNotEmpty() }?.let { return it }

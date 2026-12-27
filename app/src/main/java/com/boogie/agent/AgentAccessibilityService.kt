@@ -30,6 +30,26 @@ class AgentAccessibilityService : AccessibilityService() {
     companion object {
         var instance: AgentAccessibilityService? = null
         private const val MAX_STEPS = 500
+        private val CHESS_PUZZLE_NEG_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z])(?:неверн\w*|неправильн\w*|не\s+решен\w*|не\s+удалось|incorrect|wrong|not\s+solved|unsolved)(?![А-Яа-яЁёA-Za-z])""", RegexOption.IGNORE_CASE)
+        private val CHESS_PUZZLE_POS_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z])(?:решено|solved|выполнено|верно|correct|следующая\s+задача|next\s+puzzle|задача\s+решена|puzzle\s+solved|отлично)(?![А-Яа-яЁёA-Za-z])""", RegexOption.IGNORE_CASE)
+        private val CHESS_GAME_OVER_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z])(?:мат|шах\s+и\s+мат|checkmate|побед\w*|выиграл\w*|проиграл\w*|won|winner|ничь\w*|пат|draw|stalemate|реванш|rematch|новая\s+партия|new\s+game|game\s+review|обзор\s+партии|сдался|resigned|время\s+вышло|time\s+out)(?![А-Яа-яЁёA-Za-z])""", RegexOption.IGNORE_CASE)
+        private val CHESS_ACTIVE_CTRL_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z])(?:сдаться|прервать|resign|abort)(?![А-Яа-яЁёA-Za-z])""", RegexOption.IGNORE_CASE)
+        private val SHADE_HINT_REGEX = Regex("""(notification_stack|clear_all|очистить\s+все|уведомлен|notifications|быстрые\s+настройки|quick\s+settings|qs_|media_controls|фонарик|авиарежим|wi-fi|bluetooth|яркость)""", RegexOption.IGNORE_CASE)
+    }
+
+    private data class ActionOutcome(val succeeded: Boolean, val shouldContinue: Boolean = true)
+
+    private fun shortText(t: String, maxLen: Int): String =
+        if (t.length > maxLen) "${t.take(maxLen)}…(${t.length})" else t
+
+    private fun requestSendApproval(action: AgentAction) {
+        val rootNow = getActiveRootWindow()
+        session.pendingApprovalPkg = rootNow?.packageName?.toString().orEmpty()
+        session.pendingApprovalHeader = extractChatHeaderTitle(rootNow)
+        session.pendingApprovalDraft = lastTypedText
+        session.markAwaitingApproval()
+        AgentState.setPendingAction(action)
+        AgentState.setStatus(Status.AWAITING_APPROVAL, "Жду подтверждения отправки")
     }
 
     private val agentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -337,8 +357,7 @@ class AgentAccessibilityService : AccessibilityService() {
         node.getBoundsInScreen(r)
         val (sw, sh) = getRealScreenSize()
         if (r.width() > 0 && r.height() > 0 && r.intersect(0, 0, sw, sh)) {
-            dispatchGestureTap(r.centerX(), r.centerY())
-            return true
+            return dispatchGestureTap(r.centerX(), r.centerY())
         }
         return false
     }
@@ -974,6 +993,11 @@ class AgentAccessibilityService : AccessibilityService() {
                 break
             }
 
+            if (waitUserSkipRequested || goalEditedWhilePaused) {
+                waitUserSkipRequested = false
+                AgentState.addDetailedOnly("[WAIT] Прервано пользователем")
+                break
+            }
             if (wakeOnIncoming && lastIncomingMessageMs > baselineIncomingMs) {
                 wokeByMessage = true
                 break
@@ -983,22 +1007,24 @@ class AgentAccessibilityService : AccessibilityService() {
             incomingMessageSignal = sig
             val slice = minOf(remainingMs, 400L)
             val stepStart = android.os.SystemClock.elapsedRealtime()
-            withTimeoutOrNull(slice) {
-                sig.await()
-            }
-            if (incomingMessageSignal === sig) {
-                incomingMessageSignal = null
+            try {
+                withTimeoutOrNull(slice) {
+                    sig.await()
+                }
+            } finally {
+                if (incomingMessageSignal === sig) {
+                    incomingMessageSignal = null
+                }
             }
 
-            if (sig.isCompleted) {
-                if (wakeOnIncoming && lastIncomingMessageMs > baselineIncomingMs) {
-                    wokeByMessage = true
-                    break
-                } else if (waitUserSkipRequested || goalEditedWhilePaused) {
-                    waitUserSkipRequested = false
-                    AgentState.addDetailedOnly("[WAIT] Прервано пользователем")
-                    break
-                }
+            if (wakeOnIncoming && lastIncomingMessageMs > baselineIncomingMs) {
+                wokeByMessage = true
+                break
+            }
+            if (waitUserSkipRequested || goalEditedWhilePaused) {
+                waitUserSkipRequested = false
+                AgentState.addDetailedOnly("[WAIT] Прервано пользователем")
+                break
             }
             val elapsed = (android.os.SystemClock.elapsedRealtime() - stepStart).coerceAtLeast(1L)
             remainingMs -= elapsed
@@ -1186,8 +1212,9 @@ class AgentAccessibilityService : AccessibilityService() {
         stopUiDiffWatch(clearLog = (incomingReply == null))
         if (::gemini.isInitialized) gemini.cancelActiveRequest()
         activeApiJob?.cancel()
-        loopJob?.cancel()
-        session.beginNewTask(incomingReply)
+        val prevLoopJob = loopJob
+        prevLoopJob?.cancel()
+        val myTaskGen = session.beginNewTask(incomingReply)
         if (incomingReply == null) {
             AgentState.reset()
             pendingMiniWindowApply = false
@@ -1231,48 +1258,43 @@ class AgentAccessibilityService : AccessibilityService() {
                 AgentState.attachedInlineMedia.isNotEmpty()
             val fastCmd = if (hasAtts) null else LocalFastPath.parse(cleanGoal, prefs)
             if (fastCmd != null) {
+                val fastStartMs = android.os.SystemClock.elapsedRealtime()
+                fun finishFast(msg: String, ok: Boolean) {
+                    val fastDurMs = (android.os.SystemClock.elapsedRealtime() - fastStartMs).coerceAtLeast(0L)
+                    AgentState.addLog(msg)
+                    if (ok) session.markCompleted() else session.markStopped()
+                    AgentState.finishTask("$msg (локально, $fastDurMs мс)", aborted = !ok)
+                }
                 when (fastCmd) {
                     is FastCommand.SetAlarm -> {
                         val ok = executeSetAlarm(fastCmd.hour, fastCmd.minute, fastCmd.label)
                         val fmt = String.format("%02d:%02d", fastCmd.hour, fastCmd.minute)
-                        val msg = if (ok) "Мгновенно поставил и включил будильник на $fmt" else "Не удалось поставить будильник"
-                        AgentState.addLog(msg)
-                        AgentState.finishTask("$msg (локально, 0 мс)", aborted = !ok)
+                        finishFast(if (ok) "Мгновенно поставил и включил будильник на $fmt" else "Не удалось поставить будильник", ok)
                         return
                     }
                     is FastCommand.SetTimer -> {
                         val ok = executeSetTimer(fastCmd.seconds, fastCmd.label)
-                        val msg = if (ok) "Мгновенно запустил таймер на ${fastCmd.seconds} сек." else "Не удалось запустить таймер"
-                        AgentState.addLog(msg)
-                        AgentState.finishTask("$msg (локально, 0 мс)", aborted = !ok)
+                        finishFast(if (ok) "Мгновенно запустил таймер на ${fastCmd.seconds} сек." else "Не удалось запустить таймер", ok)
                         return
                     }
                     is FastCommand.OpenApp -> {
                         val ok = launchAppSmart(fastCmd.appQuery)
-                        val msg = if (ok) "Мгновенно открыл: ${fastCmd.appQuery}" else "Не удалось найти приложение: ${fastCmd.appQuery}"
-                        AgentState.addLog(msg)
-                        AgentState.finishTask("$msg (локально, 0 мс)", aborted = !ok)
+                        finishFast(if (ok) "Мгновенно открыл: ${fastCmd.appQuery}" else "Не удалось найти приложение: ${fastCmd.appQuery}", ok)
                         return
                     }
                     is FastCommand.WebSearch -> {
                         val ok = executeWebSearch(fastCmd.queryOrUrl)
-                        val msg = if (ok) "Мгновенно открыл поиск/сайт: ${fastCmd.queryOrUrl}" else "Не удалось открыть браузер"
-                        AgentState.addLog(msg)
-                        AgentState.finishTask("$msg (локально, 0 мс)", aborted = !ok)
+                        finishFast(if (ok) "Мгновенно открыл поиск/сайт: ${fastCmd.queryOrUrl}" else "Не удалось открыть браузер", ok)
                         return
                     }
                     is FastCommand.Dial -> {
                         val ok = executeDial(fastCmd.phone)
-                        val msg = if (ok) "Мгновенно открыл набор: ${fastCmd.phone}" else "Не удалось открыть звонилку"
-                        AgentState.addLog(msg)
-                        AgentState.finishTask("$msg (локально, 0 мс)", aborted = !ok)
+                        finishFast(if (ok) "Мгновенно открыл набор: ${fastCmd.phone}" else "Не удалось открыть звонилку", ok)
                         return
                     }
                     is FastCommand.OpenNotifications -> {
                         val ok = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-                        val msg = if (ok) "Мгновенно открыл шторку уведомлений" else "Не удалось открыть шторку"
-                        AgentState.addLog(msg)
-                        AgentState.finishTask("$msg (локально, 0 мс)", aborted = !ok)
+                        finishFast(if (ok) "Мгновенно открыл шторку уведомлений" else "Не удалось открыть шторку", ok)
                         return
                     }
                 }
@@ -1283,8 +1305,19 @@ class AgentAccessibilityService : AccessibilityService() {
         AgentState.setStatus(Status.RUNNING, "Анализирую экран...")
 
         loopJob = serviceScope.launch {
-            if (incomingReply != null) delay(900)
-            runLoop(incomingReply)
+            try {
+                prevLoopJob?.cancelAndJoin()
+                if (session.taskGeneration != myTaskGen) return@launch
+                if (incomingReply != null) delay(900)
+                if (session.taskGeneration != myTaskGen) return@launch
+                runLoop(incomingReply, myTaskGen)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (session.taskGeneration == myTaskGen) {
+                    stopAgent("Внутренняя ошибка агента: ${t.javaClass.simpleName}: ${t.message?.take(120)}")
+                }
+            }
         }
     }
 
@@ -1346,11 +1379,11 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun updateGoalDuringPause(newRawGoal: String, resumeImmediately: Boolean = false) {
+    fun updateGoalDuringPause(newRawGoal: String, resumeImmediately: Boolean = false, replacePayload: Boolean = false) {
         val raw = newRawGoal.trim()
         if (raw.isEmpty()) return
         val (cleanGoal, newPayload) = extractAttachedPayload(raw)
-        if (newPayload.isNotBlank()) {
+        if (replacePayload || newPayload.isNotBlank()) {
             AgentState.attachedPayload = newPayload
         }
         AgentState.currentGoal = cleanGoal
@@ -1402,48 +1435,115 @@ class AgentAccessibilityService : AccessibilityService() {
             cancelActiveApiForPause()
         }
         serviceScope.launch {
-            var undoDesc = "Откатил действие: ${last.action}"
-            when (last.action) {
+            var undoDone = false
+            val undoDesc = when (last.action) {
                 "type" -> {
                     val root = getActiveRootWindow()
                     val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                    if (focused != null && focused.isEditable) {
-                        val curText = focused.text?.toString().orEmpty()
-                        val pref = (lastTypedText.ifEmpty { last.text }).trim().take(24)
-                        if (pref.isEmpty() || curText.contains(pref, ignoreCase = true)) {
+                    if (focused == null || !focused.isEditable) {
+                        "Пропустил откат ввода: нет редактируемого поля в фокусе"
+                    } else {
+                        val curIsHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focused.isShowingHintText
+                        val curText = if (curIsHint) "" else focused.text?.toString().orEmpty()
+                        val expected = session.lastTypedResultText.ifEmpty { last.text }
+                        if (expected.isNotEmpty() && curText == expected) {
+                            val restoreText = session.lastTypedOriginalText
                             val args = Bundle().apply {
-                                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, restoreText)
                             }
                             if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                                lastTypedText = ""
-                                undoDesc = "Очистил введённый текст «${last.text.take(25)}»"
-                            } else undoDesc = "Не удалось очистить поле ввода"
-                        } else undoDesc = "Пропустил очистку: в фокусе другое поле или текст изменён"
+                                undoDone = true
+                                lastTypedText = restoreText
+                                session.lastTypedOriginalText = ""
+                                session.lastTypedResultText = ""
+                                if (restoreText.isEmpty()) "Очистил введённый текст «${shortText(last.text, 25)}»"
+                                else "Восстановил исходный текст в поле ввода"
+                            } else "Не удалось изменить текст в поле ввода"
+                        } else {
+                            "Пропустил очистку: текст в поле изменён вручную или другое поле в фокусе"
+                        }
                     }
                 }
                 "click", "open_app", "web_search" -> {
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                    undoDesc = "Выполнил возврат Назад после ${last.action}"
+                    val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+                    undoDone = ok
+                    if (ok) "Выполнил возврат Назад после ${last.action}" else "Не удалось выполнить возврат Назад"
                 }
                 "swipe" -> {
-                    executeAction(last.copy(x = last.x2, y = last.y2, x2 = last.x, y2 = last.y), bypassedApproval = true)
-                    undoDesc = "Выполнил обратный свайп"
+                    val res = executeAction(last.copy(x = last.x2, y = last.y2, x2 = last.x, y2 = last.y), bypassedApproval = true)
+                    undoDone = res.succeeded
+                    if (res.succeeded) "Выполнил обратный свайп" else "Не удалось выполнить обратный свайп"
+                }
+                else -> {
+                    "Действие «${last.action}» не поддерживает откат"
                 }
             }
-            AgentState.lastExecutedAction = null
-            AgentState.addLog("СИСТЕМА (ОТКАТ): $undoDesc. Учти отмену и выбери другой шаг.")
+            if (undoDone) AgentState.lastExecutedAction = null
+            AgentState.addLog("СИСТЕМА (ОТКАТ): $undoDesc.")
         }
     }
 
     fun approvePendingAction() {
         val action = AgentState.pendingAction.value ?: return
-        loopJob?.cancel()
+        val rootNow = getActiveRootWindow()
+        val curPkg = rootNow?.packageName?.toString().orEmpty()
+        val curHeader = extractChatHeaderTitle(rootNow)
+        if (session.pendingApprovalPkg.isNotEmpty() && curPkg != session.pendingApprovalPkg) {
+            AgentState.setPendingAction(null)
+            session.markPaused()
+            AgentState.setStatus(Status.PAUSED, "Экран изменился — подтверждение отменено")
+            AgentState.addLog("Подтверждение отменено: открыто другое приложение ($curPkg вместо ${session.pendingApprovalPkg}).")
+            return
+        }
+        if (session.pendingApprovalHeader.isNotEmpty() && curHeader.isNotEmpty() &&
+            !curHeader.equals(session.pendingApprovalHeader, ignoreCase = true)
+        ) {
+            AgentState.setPendingAction(null)
+            session.markPaused()
+            AgentState.setStatus(Status.PAUSED, "Чат изменился — подтверждение отменено")
+            AgentState.addLog("Подтверждение отменено: открыт другой чат («$curHeader» вместо «${session.pendingApprovalHeader}»).")
+            return
+        }
+        if (session.pendingApprovalDraft.isNotEmpty() && rootNow != null) {
+            val edits = mutableListOf<AccessibilityNodeInfo>()
+            findAllEditables(rootNow, edits)
+            val draftTrim = session.pendingApprovalDraft.trim()
+            if (edits.isNotEmpty() && edits.none {
+                    val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && it.isShowingHintText
+                    !isHint && (it.text?.toString() ?: "").trim() == draftTrim
+                }
+            ) {
+                AgentState.setPendingAction(null)
+                session.markPaused()
+                AgentState.setStatus(Status.PAUSED, "Черновик изменился — подтверждение отменено")
+                AgentState.addLog("Подтверждение отменено: текст в поле ввода изменился.")
+                return
+            }
+        }
+        val prevLoopJob = loopJob
+        prevLoopJob?.cancel()
+        val myTaskGen = session.taskGeneration
         AgentState.setPendingAction(null)
+        session.pendingApprovalPkg = ""
+        session.pendingApprovalHeader = ""
+        session.pendingApprovalDraft = ""
+        session.markResumed()
         AgentState.setStatus(Status.RUNNING, "Подтверждено, отправляю...")
         loopJob = serviceScope.launch {
-            executeAction(action, bypassedApproval = true)
-            delay(700)
-            runLoop(null)
+            try {
+                prevLoopJob?.cancelAndJoin()
+                if (session.taskGeneration != myTaskGen) return@launch
+                executeAction(action, bypassedApproval = true)
+                delay(700)
+                if (session.taskGeneration != myTaskGen) return@launch
+                runLoop(null, myTaskGen)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (session.taskGeneration == myTaskGen) {
+                    stopAgent("Внутренняя ошибка агента: ${t.javaClass.simpleName}: ${t.message?.take(120)}")
+                }
+            }
         }
     }
 
@@ -1531,18 +1631,17 @@ class AgentAccessibilityService : AccessibilityService() {
         return found
     }
 
-    private suspend fun runLoop(initialReply: String?) {
+    private suspend fun runLoop(initialReply: String?, taskGen: Long) {
         var replyContext = initialReply
         session.resetLoopCounters()
         var (realW, realH) = getRealScreenSize()
-        val taskStartMs = System.currentTimeMillis()
-        val seenDownloadFiles = HashSet<String>()
-        var prevBrowserTabCount = -1
+        if (session.taskStartMs <= 0L) session.taskStartMs = System.currentTimeMillis()
+        val taskStartMs = session.taskStartMs
+        val seenDownloadFiles = session.seenDownloadFiles
         var lastStepClickedDownload = false
         var lastStepActionName = ""
-        var totalApiCalls = 0
         val maxTotalApiCalls = MAX_STEPS + 100
-        while (currentCoroutineContext().isActive && AgentState.stepCount < MAX_STEPS) {
+        while (currentCoroutineContext().isActive && session.taskGeneration == taskGen && AgentState.stepCount < MAX_STEPS) {
             var wasPaused = false
             while (currentCoroutineContext().isActive && AgentState.status.value == Status.PAUSED) {
                 wasPaused = true
@@ -1610,7 +1709,9 @@ class AgentAccessibilityService : AccessibilityService() {
                 uiUnchanged = uiJson.isNotEmpty() && uiJson == prevUiSnap
             }
             prevStepUiJson = uiJson
-            if (activePkg == "com.android.systemui") openedNotificationsInGoal = true
+            if (activePkg == "com.android.systemui" && activeRect.height() >= realH * 0.45f && SHADE_HINT_REGEX.containsMatchIn(uiJson)) {
+                openedNotificationsInGoal = true
+            }
             val isCanvasGame = activePkg.lowercase().let { it.contains("chess") || it.contains("lichess") }
             val needVision = forceNextVision || isCanvasGame || (uiUnchanged && !lastStepWasPassiveWait) || nodeCount < 2 || hasBlindListRows || (isBrowser && informativeTextCount < 4)
             forceNextVision = false
@@ -1648,7 +1749,8 @@ class AgentAccessibilityService : AccessibilityService() {
             val adaptiveRoiThr = kotlin.math.ceil(avgTileNoise * 2.0f + 2f).toInt().coerceIn(2, 6)
             val hasLocalReaction = (diffRep.maxTileChanged >= adaptiveTileThr) ||
                 (diffRep.roiChanged >= adaptiveRoiThr && diffRep.maxTileChanged >= 2)
-            val visualChanged = diffPts < 0 || diffPts >= adaptiveGlobalThr || hasLocalReaction
+            val visualComparable = screenshotB64 != null && diffPts >= 0
+            val visualChanged = visualComparable && (diffPts >= adaptiveGlobalThr || hasLocalReaction)
 
             if (wasPaused) {
                 lastStepWasBlocked = false
@@ -1659,10 +1761,10 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
                 lastStepWasBlocked = false
             } else if (AgentState.stepCount > 1 && !lastStepWasPassiveWait) {
-                val screenChanged = if (isCanvasGame && screenshotB64 != null && diffPts >= 0) {
+                val screenChanged = if (isCanvasGame && visualComparable) {
                     visualChanged
                 } else {
-                    !uiUnchanged || (screenshotB64 != null && visualChanged)
+                    !uiUnchanged || visualChanged
                 }
                 if (!screenChanged) {
                     if (diffPts >= 0) {
@@ -1691,17 +1793,17 @@ class AgentAccessibilityService : AccessibilityService() {
                     consecutiveNoEffectSteps = 0
                     lastStepFeedback = ""
                 }
-            } else if (!uiUnchanged || (screenshotB64 != null && visualChanged)) {
+            } else if (!uiUnchanged || visualChanged) {
                 consecutiveGameWaits = 0
             }
-            if (isCanvasGame && uiUnchanged && !lastStepWasPassiveWait && !wasPaused) {
+            if (isCanvasGame && uiUnchanged && visualComparable && !visualChanged && !lastStepWasPassiveWait && !wasPaused) {
                 sameUiStreak++
                 if (sameUiStreak >= 4 && consecutiveNoEffectSteps == 0) {
                     consecutiveNoEffectSteps = 2
                     val avoidHint = if (recentFailedCoords.isNotEmpty()) " Избегай уже проверенных точек: ${recentFailedCoords.joinToString(", ")}." else ""
                     lastStepFeedback = "Уже $sameUiStreak шагов подряд в игре не зафиксирован ни один ход (только выделение или сброс фигуры). Проверь, не под шахом ли король и не заблокирована ли фигура — выбери ДРУГУЮ свою фигуру ОДНИМ кликом.$avoidHint"
                 }
-            } else if (!uiUnchanged && (!isCanvasGame || visualChanged)) {
+            } else if (!uiUnchanged || (isCanvasGame && visualChanged)) {
                 sameUiStreak = 0
                 recentFailedCoords.clear()
             }
@@ -1719,16 +1821,16 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             if (isBrowser) {
                 val curTabs = parseBrowserTabCount(uiJson)
-                if (lastStepActionName == "click" && prevBrowserTabCount > 0 && curTabs > prevBrowserTabCount) {
-                    AgentState.addDetailedOnly("[BROWSER] Новая вкладка после клика ($prevBrowserTabCount -> $curTabs)")
-                    lastStepFeedback = listOf(lastStepFeedback, "ВНИМАНИЕ [БРАУЗЕР]: после клика открылась новая вкладка ($prevBrowserTabCount -> $curTabs)! На сайтах загрузки это часто попандер/реклама или дубль — если загрузка не пошла, сразу нажми back.").filter { it.isNotBlank() }.joinToString(" ")
+                if (lastStepActionName == "click" && session.prevBrowserTabCount > 0 && curTabs > session.prevBrowserTabCount) {
+                    AgentState.addDetailedOnly("[BROWSER] Новая вкладка после клика (${session.prevBrowserTabCount} -> $curTabs)")
+                    lastStepFeedback = listOf(lastStepFeedback, "ВНИМАНИЕ [БРАУЗЕР]: после клика открылась новая вкладка (${session.prevBrowserTabCount} -> $curTabs)! На сайтах загрузки это часто попандер/реклама или дубль — если загрузка не пошла, сразу нажми back.").filter { it.isNotBlank() }.joinToString(" ")
                 }
                 if (goalWantsDl && !lastStepClickedDownload && lastStepActionName != "wait" && newDlLabels.isEmpty() &&
                     (uiJson.contains("Скачивание ", true) || uiJson.contains("Ожидание скачивания", true))
                 ) {
                     lastStepFeedback = listOf(lastStepFeedback, "ВНИМАНИЕ [БРАУЗЕР]: плашка «Скачивание…» внизу могла остаться от ПРОШЛОГО файла — не отмечай текущий трек как [OK], пока реально не нажмёшь кнопку скачивания на этой странице.").filter { it.isNotBlank() }.joinToString(" ")
                 }
-                if (curTabs > 0) prevBrowserTabCount = curTabs
+                if (curTabs > 0) session.prevBrowserTabCount = curTabs
             }
             lastStepWasPassiveWait = false
 
@@ -1738,11 +1840,11 @@ class AgentAccessibilityService : AccessibilityService() {
                 continue
             }
 
-            if (totalApiCalls >= maxTotalApiCalls) {
-                stopAgent("Достигнут общий лимит запросов к ИИ ($totalApiCalls)")
+            if (session.taskApiCalls >= maxTotalApiCalls) {
+                stopAgent("Достигнут общий лимит запросов к ИИ (${session.taskApiCalls})")
                 return
             }
-            totalApiCalls++
+            session.taskApiCalls++
             val historyText = AgentState.getActionLogTail(12).joinToString("\n")
             AgentState.setProgressMessage("Шаг ${AgentState.stepCount}: думаю...")
 
@@ -1785,7 +1887,8 @@ class AgentAccessibilityService : AccessibilityService() {
                             isGroupChat = isCurrentChatGroup(activeRoot),
                             hasBlindListRows = hasBlindListRows,
                             noEffectCount = consecutiveNoEffectSteps,
-                            lastStepFeedback = lastStepFeedback
+                            lastStepFeedback = lastStepFeedback,
+                            shouldApplySideEffects = { session.taskGeneration == taskGen && !reqPauseCanceled.get() && AgentState.status.value != Status.PAUSED }
                         )
                     }
                     activeApiJob = reqDeferred
@@ -1815,6 +1918,7 @@ class AgentAccessibilityService : AccessibilityService() {
             } catch (e: Exception) {
                 Result.failure(e)
             }
+            if (session.taskGeneration != taskGen) return
             if (reqPauseCanceled.get() || AgentState.status.value == Status.PAUSED) {
                 apiCanceledByPause = false
                 AgentState.addDetailedOnly("[PAUSE] Ответ API пришёл уже на паузе — отбрасываю и пересчитаю после продолжения")
@@ -1925,10 +2029,10 @@ class AgentAccessibilityService : AccessibilityService() {
                     val planStr = actionsBatch.joinToString(" -> ") { a ->
                         when (a.action) {
                             "open_app" -> "open_app(${a.packageName})"
-                            "web_search" -> "web_search(${a.text.take(24)})"
+                            "web_search" -> "web_search(${shortText(a.text, 24)})"
                             "click" -> "click(${a.nodeId.ifEmpty { "raw" }}@${a.x},${a.y})"
                             "swipe" -> "swipe(${a.x},${a.y}->${a.x2},${a.y2})"
-                            "type" -> "type(${a.text.take(16)})"
+                            "type" -> "type(${shortText(a.text, 16)})"
                             "wait" -> "wait(${a.seconds}s)"
                             else -> a.action
                         }
@@ -1938,8 +2042,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
                 val isSendClick = !prefs.autoSendMessages && action.action == "click" && lastTypedText.isNotEmpty() && isLikelySendButton(action)
                 if (isSendClick) {
-                    AgentState.setPendingAction(action.copy(text = lastTypedText))
-                    AgentState.setStatus(Status.AWAITING_APPROVAL, "Жду подтверждения отправки")
+                    requestSendApproval(action.copy(text = lastTypedText))
                     return
                 }
 
@@ -1966,7 +2069,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         forceNextVision = true
                         AgentState.addLog("СИСТЕМА: Клик по (${action.x},${action.y}) уже повторялся и ничего не меняет! Эта вкладка/кнопка уже активна или не срабатывает — выбери другой элемент, или проскролль экран.")
                     } else {
-                        AgentState.addLog("СИСТЕМА: Действие '${action.action}' уже выполнено дважды! Переходи к следующему этапу или вызови done.")
+                        AgentState.addLog("СИСТЕМА: Действие '${action.action}' уже выполнено $repeatCount раз(а)! Переходи к следующему этапу или вызови done.")
                     }
                     lastActionSig = ""
                     repeatCount = 0
@@ -1999,32 +2102,39 @@ class AgentAccessibilityService : AccessibilityService() {
             val actStartMs = android.os.SystemClock.elapsedRealtime()
             isAgentPerformingAction = true
             actionAlreadyWaitedUi = false
-            val shouldContinue = try {
+            if (session.taskGeneration != taskGen) return
+            val outcome = try {
                 executeAction(action, bypassedApproval = false)
             } finally {
                 isAgentPerformingAction = false
                 agentActionFinishedAtMs = android.os.SystemClock.elapsedRealtime()
             }
             val actDurMs = android.os.SystemClock.elapsedRealtime() - actStartMs
-            if (action.action != "done" && action.action != "wait_reply") {
-                AgentState.lastExecutedAction = action
-            }
             val actCoords = if (action.action == "swipe") {
                 "x=${action.x}, y=${action.y} -> x2=${action.x2}, y2=${action.y2}"
             } else {
                 "x=${action.x}, y=${action.y}"
             }
-            AgentState.addDetailedOnly("Выполнено: ${action.action} (id=${action.nodeId}, $actCoords, text=${action.text.take(20)}) за ${actDurMs} мс")
-            executedDescs.add(
-                when (action.action) {
-                    "click" -> "click(${action.x},${action.y})"
-                    "swipe" -> "swipe(${action.x},${action.y}->${action.x2},${action.y2})"
-                    else -> action.action
+            val txtTag = shortText(action.text, 20)
+            if (outcome.succeeded) {
+                if (action.action != "done" && action.action != "wait_reply") {
+                    AgentState.lastExecutedAction = action
                 }
-            )
-            lastExecutedSummary = executedDescs.joinToString(" -> ")
+                AgentState.addDetailedOnly("Выполнено: ${action.action} (id=${action.nodeId}, $actCoords, text=$txtTag) за ${actDurMs} мс")
+                executedDescs.add(
+                    when (action.action) {
+                        "click" -> "click(${action.x},${action.y})"
+                        "swipe" -> "swipe(${action.x},${action.y}->${action.x2},${action.y2})"
+                        else -> action.action
+                    }
+                )
+                lastExecutedSummary = executedDescs.joinToString(" -> ")
+            } else {
+                AgentState.addDetailedOnly("[ACT-FAIL] ${action.action} (id=${action.nodeId}, $actCoords, text=$txtTag) за ${actDurMs} мс")
+                lastStepFeedback = listOf(lastStepFeedback, "Прошлое действие [${action.action}] не выполнилось.").filter { it.isNotBlank() }.joinToString(" ")
+            }
             if (action.action == "wait") lastStepWasPassiveWait = true
-                if (!shouldContinue) return
+                if (!outcome.shouldContinue) return
                 if (idx == 0 && actionsBatch.all { it.action == "wait" || it.action == "wait_reply" }) {
                     AgentState.stepCount = (AgentState.stepCount - 1).coerceAtLeast(0)
                 }
@@ -2054,24 +2164,26 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun executeAction(action: AgentAction, bypassedApproval: Boolean): Boolean {
+    private suspend fun executeAction(action: AgentAction, bypassedApproval: Boolean): ActionOutcome {
         when (action.action) {
             "set_alarm" -> {
-                if (action.hour in 0..23 && action.minute in 0..59) {
-                    val ok = executeSetAlarm(action.hour, action.minute, action.text)
+                val ok = if (action.hour in 0..23 && action.minute in 0..59) {
+                    val launched = executeSetAlarm(action.hour, action.minute, action.text)
                     val fmt = String.format("%02d:%02d", action.hour, action.minute)
-                    AgentState.addLog(if (ok) "Поставил и включил будильник на $fmt" else "Не удалось поставить будильник")
+                    AgentState.addLog(if (launched) "Поставил и включил будильник на $fmt" else "Не удалось поставить будильник")
+                    launched
                 } else {
                     AgentState.addLog("Некорректное время будильника")
+                    false
                 }
                 delay(400)
-                return true
+                return ActionOutcome(succeeded = ok)
             }
             "set_timer" -> {
                 val ok = executeSetTimer(action.seconds, action.text)
                 AgentState.addLog(if (ok) "Запустил таймер на ${action.seconds} сек." else "Не удалось запустить таймер")
                 delay(400)
-                return true
+                return ActionOutcome(succeeded = ok)
             }
             "web_search" -> {
                 val cleanUrl = action.text.trim()
@@ -2091,7 +2203,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         AgentState.addLog(if (ok) "Юзернейм @$tgHandle не указан в задаче/памяти — открыл ExteraGram для поиска по имени" else "Не удалось открыть ExteraGram")
                         waitForUiUpdate(1100L, 160L)
                         if (ok) ensureMiniWindowIfNeeded()
-                        return true
+                        return ActionOutcome(succeeded = ok)
                     }
                 }
                 if (cleanUrl.startsWith("tg://")) agentTargetPackage = "telegram"
@@ -2101,19 +2213,19 @@ class AgentAccessibilityService : AccessibilityService() {
                 AgentState.addLog(if (ok) (if (isDeepLink) "Открыл диалог по ссылке: $cleanUrl" else "Открыл в браузере: $cleanUrl") else "Не удалось открыть ссылку")
                 waitForUiUpdate(if (isDeepLink) 1700L else 2500L, if (isDeepLink) 550L else 850L)
                 if (ok) ensureMiniWindowIfNeeded()
-                return true
+                return ActionOutcome(succeeded = ok)
             }
             "dial" -> {
                 val ok = executeDial(action.text)
                 AgentState.addLog(if (ok) "Открыл набор номера: ${action.text}" else "Не удалось открыть звонилку")
                 delay(600)
-                return true
+                return ActionOutcome(succeeded = ok)
             }
             "share_attachment" -> {
                 val files = AgentState.attachedFiles
                 if (files.isEmpty()) {
                     AgentState.addLog("Нет прикреплённых файлов для отправки")
-                    return true
+                    return ActionOutcome(succeeded = false)
                 }
                 val rawIdx = action.text.trim()
                 val parsedNum = rawIdx.toIntOrNull()
@@ -2122,14 +2234,14 @@ class AgentAccessibilityService : AccessibilityService() {
                     rawIdx.isEmpty() && files.size == 1 -> 0
                     else -> {
                         AgentState.addLog("Вложение не выбрано: некорректный номер «$rawIdx» (1..${files.size})")
-                        return true
+                        return ActionOutcome(succeeded = false)
                     }
                 }
                 val att = files[idx]
                 val file = java.io.File(att.localPath)
                 if (!file.exists()) {
                     AgentState.addLog("Прикреплённый файл не найден: ${att.name}")
-                    return true
+                    return ActionOutcome(succeeded = false)
                 }
                 try {
                     val uri = androidx.core.content.FileProvider.getUriForFile(
@@ -2168,10 +2280,11 @@ class AgentAccessibilityService : AccessibilityService() {
                     AgentState.addLog("Передал вложение «${att.name}» в ${resolvedPkg.ifEmpty { "выбор приложения" }}")
                     waitForUiUpdate(1200L, 260L)
                     ensureMiniWindowIfNeeded()
+                    return ActionOutcome(succeeded = true)
                 } catch (e: Exception) {
                     AgentState.addLog("Не удалось передать вложение: ${e.message}")
+                    return ActionOutcome(succeeded = false)
                 }
-                return true
             }
             "open_app" -> {
                 agentTargetPackage = action.packageName
@@ -2201,19 +2314,24 @@ class AgentAccessibilityService : AccessibilityService() {
                 } else {
                     waitForUiUpdate(1100L, 160L)
                 }
-                return true
+                return ActionOutcome(succeeded = ok)
             }
             "click" -> {
                 val wasSend = lastTypedText.isNotEmpty() && isCurrentWindowMessenger()
+                val draftToLog = lastTypedText
                 if (wasSend) startUiDiffWatch(reset = true)
-                performSmartClick(action.nodeId, action.x, action.y)
+                val clickOk = performSmartClick(action.nodeId, action.x, action.y)
                 if (bypassedApproval) {
-                    AgentState.addLog("Отправил сообщение: «$lastTypedText»")
-                    hasSentMessageInTask = true
-                    lastTypedText = ""
+                    if (clickOk) {
+                        AgentState.addLog("Отправил сообщение: «$draftToLog»")
+                        hasSentMessageInTask = true
+                        lastTypedText = ""
+                    } else {
+                        AgentState.addLog("Не удалось нажать кнопку отправки — черновик «$draftToLog» сохранён.")
+                    }
                 }
-                if (wasSend) waitForUiUpdate(1100L, 160L)
-                return true
+                if (wasSend && clickOk) waitForUiUpdate(1100L, 160L)
+                return ActionOutcome(succeeded = clickOk)
             }
             "type" -> {
                 val rootCheck = getActiveRootWindow()
@@ -2222,27 +2340,29 @@ class AgentAccessibilityService : AccessibilityService() {
                 val topSearchLimitY = (getRealScreenSize().second * 0.18f).toInt().coerceAtLeast(220)
                 if (isChatAppCheck && action.y in 1..topSearchLimitY && lastTypedText.isNotEmpty() && action.text.length > 15) {
                     AgentState.addLog("СИСТЕМА: Чат ещё не открыт! Поле наверху — это поиск. Нажми на строку результата поиска ниже (y ~ 350), а не вводи туда сообщение.")
-                    return true
+                    return ActionOutcome(succeeded = false)
                 }
                 val resolvedText = if (action.text.contains("{{PAYLOAD}}") && AgentState.attachedPayload.isNotBlank()) {
                     val rawPayload = AgentState.attachedPayload
                     val maxPayloadLen = if (isChatAppCheck) 3900 else 24_000
-                    val safePayload = if (rawPayload.length > maxPayloadLen) {
-                        val half = (maxPayloadLen - 200) / 2
-                        val cut = rawPayload.length - half * 2
-                        AgentState.addLog("Внимание: текст вложения (${rawPayload.length} симв.) сокращён на $cut симв. под лимит поля ввода")
-                        rawPayload.take(half) + "\n...\n[сокращено $cut симв.]\n...\n" + rawPayload.takeLast(half)
-                    } else {
-                        rawPayload
+                    if (rawPayload.length > maxPayloadLen) {
+                        if (AgentState.attachedFiles.isNotEmpty()) {
+                            AgentState.addLog("СИСТЕМА: Текст вложения (${rawPayload.length} симв.) превышает лимит поля ($maxPayloadLen симв.) — не обрезаю его, отправь исходный файл через share_attachment.")
+                            return ActionOutcome(succeeded = false)
+                        }
+                        session.markPaused()
+                        AgentState.addLog("Вложение (${rawPayload.length} симв.) превышает лимит поля ввода ($maxPayloadLen симв.) — отправка остановлена, чтобы не потерять середину текста.")
+                        AgentState.setStatus(Status.PAUSED, "Слишком длинное вложение (${rawPayload.length} симв.)")
+                        return ActionOutcome(succeeded = false)
                     }
-                    action.text.replace("{{PAYLOAD}}", safePayload)
+                    action.text.replace("{{PAYLOAD}}", rawPayload)
                 } else {
                     action.text
                 }
                 val ok = performSmartType(action.nodeId, action.x, action.y, resolvedText)
                 if (!ok) {
                     AgentState.addLog("Не удалось вставить текст в поле, пробую заново")
-                    return true
+                    return ActionOutcome(succeeded = false)
                 }
                 lastTypedText = if (isCurrentWindowMessenger()) resolvedText else ""
                 val logPreview = if (resolvedText.length > 120) resolvedText.take(120) + "… (${resolvedText.length} симв.)" else resolvedText
@@ -2266,26 +2386,34 @@ class AgentAccessibilityService : AccessibilityService() {
                                 AgentState.addDetailedOnly(
                                     "[AUTOSEND] cls=${sendNode.className} | id=${sendNode.viewIdResourceName} | desc=${sendNode.contentDescription} | rect=${r.left},${r.top}-${r.right},${r.bottom} | native=$clickedNative"
                                 )
-                                if (!clickedNative) {
-                                    dispatchGestureTap(r.centerX(), r.centerY())
-                                }
+                                val clickAttemptOk = if (clickedNative) true else dispatchGestureTapSuspend(r.centerX(), r.centerY())
                                 waitForUiUpdate(500L, 140L)
                                 val checkRoot = getActiveRootWindow()
                                 val checkEdits = mutableListOf<AccessibilityNodeInfo>()
                                 findAllEditables(checkRoot, checkEdits)
-                                val stillHasText = checkEdits.any { (it.text?.toString() ?: "").trim() == lastTypedText.trim() }
-                                if (!stillHasText) {
-                                    lastTypedText = ""
-                                    AgentState.addLog("Автоматически нажал кнопку отправки")
-                    hasSentMessageInTask = true
+                                val sentTrim = lastTypedText.trim()
+                                if (!clickAttemptOk) {
+                                    AgentState.addLog("СИСТЕМА: Не удалось нажать кнопку отправки (жест отклонён) — черновик «$lastTypedText» сохранён.")
+                                } else if (checkRoot == null || checkEdits.isEmpty()) {
+                                    AgentState.addLog("СИСТЕМА: Нажал кнопку отправки, но поле ввода сейчас недоступно для проверки — уточни результат на следующем шаге.")
                                 } else {
-                                    AgentState.addLog("СИСТЕМА: Нажал кнопку рядом с полем, но текст «$lastTypedText» всё ещё не отправлен! Найди и нажми кнопку отправки вручную.")
+                                    val stillHasText = checkEdits.any {
+                                        val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && it.isShowingHintText
+                                        !isHint && (it.text?.toString() ?: "").trim() == sentTrim
+                                    }
+                                    if (!stillHasText) {
+                                        lastTypedText = ""
+                                        AgentState.addLog("Автоматически нажал кнопку отправки")
+                                        hasSentMessageInTask = true
+                                    } else {
+                                        AgentState.addLog("СИСТЕМА: Нажал кнопку рядом с полем, но текст «$lastTypedText» всё ещё не отправлен! Найди и нажми кнопку отправки вручную.")
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                return true
+                return ActionOutcome(succeeded = true)
             }
             "swipe" -> {
                 val sc = sanitizeSwipeCoords(action.x, action.y, action.x2, action.y2)
@@ -2293,24 +2421,27 @@ class AgentAccessibilityService : AccessibilityService() {
                     AgentState.addDetailedOnly("[SWIPE-SAFE] Отодвинул старт свайпа от системного края: (${action.x},${action.y}) -> (${sc[0]},${sc[1]})")
                 }
                 flyCursorBeforeAction(sc[0], sc[1])
-                performSwipe(sc[0], sc[1], sc[2], sc[3])
+                val swipeOk = performSwipeSuspend(sc[0], sc[1], sc[2], sc[3])
+                if (!swipeOk) {
+                    AgentState.addDetailedOnly("[SWIPE] Жест свайпа отклонён или отменён системой")
+                }
                 delay(380L)
-                return true
+                return ActionOutcome(succeeded = swipeOk)
             }
             "back" -> {
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                return true
+                val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+                return ActionOutcome(succeeded = ok)
             }
             "home" -> {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-                return true
+                val ok = performGlobalAction(GLOBAL_ACTION_HOME)
+                return ActionOutcome(succeeded = ok)
             }
             "recents" -> {
                 AgentState.addLog("Открываю меню недавних приложений...")
                 val ok = performGlobalAction(GLOBAL_ACTION_RECENTS)
                 AgentState.addDetailedOnly("[RECENTS] performGlobalAction ok=$ok")
                 waitForUiUpdate(900L, 250L)
-                return true
+                return ActionOutcome(succeeded = ok)
             }
             "wait" -> {
                 val goalL = AgentState.currentGoal.lowercase()
@@ -2351,7 +2482,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
                 performSmartWait(effectiveSec, wakeOnIncoming = wakeOnIncoming)
                 if (!inMessenger) forceNextVision = true
-                return true
+                return ActionOutcome(succeeded = true)
             }
             "wait_reply" -> {
                 val rootNow = getActiveRootWindow()
@@ -2362,14 +2493,14 @@ class AgentAccessibilityService : AccessibilityService() {
                             val r = Rect().also { sendNode.getBoundsInScreen(it) }
                             if (r.width() > 0 && r.height() > 0) {
                                 AgentState.addDetailedOnly("[GUARD] wait_reply при autoSend=false — запрашиваю подтверждение")
-                                AgentState.setPendingAction(AgentAction("click", x = r.centerX(), y = r.centerY(), text = lastTypedText))
-                                AgentState.setStatus(Status.AWAITING_APPROVAL, "Жду подтверждения отправки")
-                                return false
+                                requestSendApproval(AgentAction("click", x = r.centerX(), y = r.centerY(), text = lastTypedText))
+                                return ActionOutcome(succeeded = true, shouldContinue = false)
                             }
                         }
+                        session.markPaused()
                         AgentState.addLog("Ожидание отложено: проверьте и отправьте черновик вручную")
                         AgentState.setStatus(Status.PAUSED, "Проверьте черновик сообщения")
-                        return true
+                        return ActionOutcome(succeeded = false)
                     }
                     if (sendNode != null) {
                         val r = Rect().also { sendNode.getBoundsInScreen(it) }
@@ -2382,7 +2513,7 @@ class AgentAccessibilityService : AccessibilityService() {
                                 waitForUiUpdate(800L, 250L)
                             } else {
                                 AgentState.addLog("Не удалось доотправить сообщение перед ожиданием ответа")
-                                return true
+                                return ActionOutcome(succeeded = false)
                             }
                         }
                     }
@@ -2394,16 +2525,17 @@ class AgentAccessibilityService : AccessibilityService() {
                 if (stayInChat) {
                     AgentState.addDetailedOnly("[WAIT] Перехватил wait_reply — остаюсь в чате и включаю умное ожидание")
                     performSmartWait(60, wakeOnIncoming = true)
-                    return true
+                    return ActionOutcome(succeeded = true)
                 }
                 val headerName = extractChatHeaderTitle(getActiveRootWindow())
                 val resolvedSender = if (headerName.isNotBlank()) headerName else action.contactName
                 AgentState.expectedSender = resolvedSender
                 AgentState.expectedPackage = action.targetApp
+                session.markWaitingForReply()
                 AgentState.addLog("Сворачиваюсь и жду ответа от «${action.contactName}»...")
                 AgentState.setStatus(Status.WAITING_FOR_REPLY, "Жду ответ от ${action.contactName}")
                 returnToAgentApp()
-                return false
+                return ActionOutcome(succeeded = true, shouldContinue = false)
             }
             "notifications", "open_notifications" -> {
                 val ok = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
@@ -2411,7 +2543,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 forceNextVision = true
                 AgentState.addLog(if (ok) "Открыл шторку уведомлений" else "Не удалось открыть шторку уведомлений")
                 delay(550L)
-                return true
+                return ActionOutcome(succeeded = ok)
             }
             "suggest_chat" -> {
                 val msg = action.report.trim().ifEmpty {
@@ -2420,6 +2552,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 val goalPrompt = AgentState.currentGoal.trim().replace(Regex("^(?:Вы:\\s*)+", RegexOption.IGNORE_CASE), "")
                 AgentState.addDetailedOnly("[MODE] suggest_chat | goal=$goalPrompt | report=${msg.take(140).replace("\n", " ")}")
                 stopUiDiffWatch(clearLog = false)
+                session.markCompleted()
                 AgentState.finishTask(
                     report = msg,
                     aborted = false,
@@ -2429,49 +2562,55 @@ class AgentAccessibilityService : AccessibilityService() {
                 if (getActiveRootWindow()?.packageName?.toString() != packageName) {
                     returnToAgentApp()
                 }
-                return false
+                return ActionOutcome(succeeded = true, shouldContinue = false)
             }
             "done" -> {
                 val goalL = AgentState.currentGoal.lowercase()
-                if (goalL.contains("шторк") && !openedNotificationsInGoal && blockedPrematureDoneCount < 2) {
-                    blockedPrematureDoneCount++
-                    forceNextVision = true
-                    AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done: не открыта шторка ($blockedPrematureDoneCount/2)")
-                    AgentState.addLog("СИСТЕМА: Ты ещё НЕ открывал шторку уведомлений! В задаче требуется проверить её — вызови {\"action\":\"notifications\"}, посмотри содержимое и только потом завершай задачу.")
-                    return true
+                var prematureFailureReason: String? = null
+                if (goalL.contains("шторк") && !openedNotificationsInGoal) {
+                    if (blockedPrematureDoneCount < 2) {
+                        blockedPrematureDoneCount++
+                        forceNextVision = true
+                        AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done: не открыта шторка ($blockedPrematureDoneCount/2)")
+                        AgentState.addLog("СИСТЕМА: Ты ещё НЕ открывал шторку уведомлений! В задаче требуется проверить её — вызови {\"action\":\"notifications\"}, посмотри содержимое и только потом завершай задачу.")
+                        return ActionOutcome(succeeded = false)
+                    } else {
+                        prematureFailureReason = "Не удалось подтвердить открытие шторки уведомлений."
+                    }
                 }
                 val curRootDone = getActiveRootWindow()
                 val curPkgDone = (curRootDone?.packageName?.toString() ?: "").lowercase()
-                if (curPkgDone.contains("chess")) {
+                if (prematureFailureReason == null && curPkgDone.contains("chess")) {
                     val screenTxt = extractScreenTextItems(curRootDone).joinToString(" ") { it.first }.lowercase()
                     val isChessPuzzle = listOf("задач", "puzzle", "головолом", "тактик").any { goalL.contains(it) }
                     if (isChessPuzzle) {
-                        val hasPuzzleDone = listOf(
-                            "решено", "solved", "выполнено", "верно", "correct",
-                            "следующая задача", "next puzzle", "задача решена", "puzzle solved", "отлично"
-                        ).any { screenTxt.contains(it) }
-                        if (!hasPuzzleDone && blockedPrematureDoneCount < 2) {
-                            blockedPrematureDoneCount++
-                            forceNextVision = true
-                            AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done в задаче дня ($blockedPrematureDoneCount/2)")
-                            AgentState.addLog("СИСТЕМА: Задача дня ещё не решена (нет статуса «Решено»/«Solved»)! Сделай ход или открой задачу дня.")
-                            return true
+                        val hasPuzzleNeg = CHESS_PUZZLE_NEG_REGEX.containsMatchIn(screenTxt)
+                        val hasPuzzleDone = !hasPuzzleNeg && CHESS_PUZZLE_POS_REGEX.containsMatchIn(screenTxt)
+                        if (!hasPuzzleDone) {
+                            if (blockedPrematureDoneCount < 2) {
+                                blockedPrematureDoneCount++
+                                forceNextVision = true
+                                AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done в задаче дня ($blockedPrematureDoneCount/2)")
+                                AgentState.addLog("СИСТЕМА: Задача дня ещё не решена (нет статуса «Решено»/«Solved»)! Сделай ход или открой задачу дня.")
+                                return ActionOutcome(succeeded = false)
+                            } else {
+                                prematureFailureReason = "Не удалось подтвердить решение шахматной задачи."
+                            }
                         }
                     } else {
-                        val hasGameOver = listOf(
-                            "мат", "checkmate", "побед", "выиграл", "проиграл", "won", "winner",
-                            "ничья", "пат", "draw", "stalemate", "реванш", "rematch",
-                            "новая партия", "new game", "game review", "обзор партии",
-                            "сдался", "resigned", "время вышло", "time out"
-                        ).any { screenTxt.contains(it) }
-                        val hasActiveControls = listOf("сдаться", "прервать", "resign", "abort").any { screenTxt.contains(it) }
+                        val hasGameOver = CHESS_GAME_OVER_REGEX.containsMatchIn(screenTxt)
+                        val hasActiveControls = CHESS_ACTIVE_CTRL_REGEX.containsMatchIn(screenTxt)
                         val maxBlocks = if (hasActiveControls) 6 else 3
-                        if (!hasGameOver && blockedPrematureDoneCount < maxBlocks) {
-                            blockedPrematureDoneCount++
-                            forceNextVision = true
-                            AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done в шахматах ($blockedPrematureDoneCount/$maxBlocks, activeCtrl=$hasActiveControls)")
-                            AgentState.addLog("СИСТЕМА: Партия ещё НЕ закончена (на экране нет мата/победы/ничьей)! Игнорируй реплики бота и продолжай играть.")
-                            return true
+                        if (!hasGameOver) {
+                            if (blockedPrematureDoneCount < maxBlocks) {
+                                blockedPrematureDoneCount++
+                                forceNextVision = true
+                                AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done в шахматах ($blockedPrematureDoneCount/$maxBlocks, activeCtrl=$hasActiveControls)")
+                                AgentState.addLog("СИСТЕМА: Партия ещё НЕ закончена (на экране нет мата/победы/ничьей)! Игнорируй реплики бота и продолжай играть.")
+                                return ActionOutcome(succeeded = false)
+                            } else {
+                                prematureFailureReason = "Партия в шахматы не подтверждена как завершённая."
+                            }
                         }
                     }
                 }
@@ -2480,11 +2619,11 @@ class AgentAccessibilityService : AccessibilityService() {
                     goalL.contains("пока не стопну") ||
                     goalL.contains("до остановки") ||
                     goalL.contains("не останавливайся")
-                if (continuousMode) {
+                if (prematureFailureReason == null && continuousMode) {
                     AgentState.addDetailedOnly("[GUARD] Заблокировал done — задача активна до ручной остановки пользователем")
                     AgentState.stepCount = (AgentState.stepCount - 1).coerceAtLeast(0)
                     performSmartWait(60, wakeOnIncoming = true)
-                    return true
+                    return ActionOutcome(succeeded = false)
                 }
                 val mentionsChat = listOf(
                     "тг", "телег", "exteragram", "вк", "whatsapp", "чат", "диалог", "избранн", "сообщен", "@"
@@ -2504,7 +2643,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     formatUiDiffTimeline().lowercase().let { it.contains("отправлено") || it.contains("отправка") || it.contains("sent") } ||
                     AgentState.taskScratchpad.lowercase().let { it.contains("отправлен") || it.contains("sent") }
                 )
-                if (wantsSendMsg && !hasSentMessageInTask && !looksLikeMediaSent) {
+                if (prematureFailureReason == null && wantsSendMsg && !hasSentMessageInTask && !looksLikeMediaSent) {
                     if (!prefs.autoSendMessages && lastTypedText.isNotEmpty()) {
                         val sendNode = findSendButtonNode(getActiveRootWindow())
                         if (sendNode != null) {
@@ -2516,9 +2655,8 @@ class AgentAccessibilityService : AccessibilityService() {
                                 text = lastTypedText
                             )
                             AgentState.addDetailedOnly("[GUARD] Модель вызвала done при autoSend=false — запрашиваю подтверждение отправки")
-                            AgentState.setPendingAction(sendAction)
-                            AgentState.setStatus(Status.AWAITING_APPROVAL, "Жду подтверждения отправки")
-                            return false
+                            requestSendApproval(sendAction)
+                            return ActionOutcome(succeeded = true, shouldContinue = false)
                         }
                     }
                     if (blockedPrematureDoneCount < 2) {
@@ -2529,33 +2667,46 @@ class AgentAccessibilityService : AccessibilityService() {
                         } else {
                             AgentState.addLog("СИСТЕМА: Сообщение ещё НЕ отправлено! Сначала введи текст в чат через \"type\" и отправь его, только потом вызывай \"done\".")
                         }
-                        return true
+                        return ActionOutcome(succeeded = false)
+                    } else {
+                        prematureFailureReason = "Не удалось подтвердить отправку сообщения."
                     }
                 }
                 val stayInChat = goalL.contains("не выходи") || goalL.contains("останься") ||
                     goalL.contains("оставайся") || goalL.contains("не сворачивай")
                 val needsReply = goalL.contains("жди от") || goalL.contains("жди ответ") ||
                     goalL.contains("дождись") || goalL.contains("как ответит") || goalL.contains("когда ответит")
-                if (needsReply && (mentionsChat || isCurrentWindowMessenger()) && !stayInChat && !hasCompletedWaitReply && blockedPrematureDoneCount < 2) {
-                    blockedPrematureDoneCount++
-                    AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done: не вызван wait_reply ($blockedPrematureDoneCount/2)")
-                    AgentState.addLog("СИСТЕМА: Нельзя завершать задачу — ты ещё не отправил первое сообщение и не перешёл в режим wait_reply!")
-                    return true
+                if (prematureFailureReason == null && needsReply && (mentionsChat || isCurrentWindowMessenger()) && !stayInChat && !hasCompletedWaitReply) {
+                    if (blockedPrematureDoneCount < 2) {
+                        blockedPrematureDoneCount++
+                        AgentState.addDetailedOnly("[GUARD] Заблокирован преждевременный done: не вызван wait_reply ($blockedPrematureDoneCount/2)")
+                        AgentState.addLog("СИСТЕМА: Нельзя завершать задачу — ты ещё не отправил первое сообщение и не перешёл в режим wait_reply!")
+                        return ActionOutcome(succeeded = false)
+                    } else {
+                        prematureFailureReason = "Не выполнен переход в режим ожидания ответа (wait_reply)."
+                    }
                 }
+                val abortedFinal = prematureFailureReason != null
                 val fullReport = buildString {
-                    appendLine(action.report.ifEmpty { "Задача выполнена." })
+                    if (prematureFailureReason != null) {
+                        appendLine("Задача не подтверждена: $prematureFailureReason")
+                        if (action.report.isNotBlank()) appendLine("Комментарий агента: ${action.report}")
+                    } else {
+                        appendLine(action.report.ifEmpty { "Задача выполнена." })
+                    }
                     appendLine("\n--- Лог действий ---")
                     AgentState.getActionLogSnapshot().forEachIndexed { i, step ->
                         appendLine("${i + 1}. $step")
                     }
                 }
-                AgentState.addDetailedOnly("[DONE] steps=${AgentState.stepCount} | report=${action.report.take(140).replace("\n", " ")}")
+                AgentState.addDetailedOnly("[${if (abortedFinal) "ABORT" else "DONE"}] steps=${AgentState.stepCount} | report=${(prematureFailureReason ?: action.report).take(140).replace("\n", " ")}")
                 stopUiDiffWatch(clearLog = false)
-                AgentState.finishTask(fullReport, aborted = false)
+                if (abortedFinal) session.markStopped() else session.markCompleted()
+                AgentState.finishTask(fullReport, aborted = abortedFinal)
                 returnToAgentApp()
-                return false
+                return ActionOutcome(succeeded = !abortedFinal, shouldContinue = false)
             }
-            else -> return true
+            else -> return ActionOutcome(succeeded = false)
         }
     }
 
@@ -2637,6 +2788,8 @@ class AgentAccessibilityService : AccessibilityService() {
                 gridB64 = rendered.base64
                 if (!rawBmp.isRecycled) rawBmp.recycle()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {}
 
         return AgentDebugSnapshot(
@@ -2660,17 +2813,23 @@ class AgentAccessibilityService : AccessibilityService() {
                             object : TakeScreenshotCallback {
                                 override fun onSuccess(screenshot: ScreenshotResult) {
                                     try {
-                                        val hwBmp = Bitmap.wrapHardwareBuffer(
-                                            screenshot.hardwareBuffer,
-                                            screenshot.colorSpace
-                                        )
-                                        screenshot.hardwareBuffer.close()
+                                        val hwBmp = try {
+                                            Bitmap.wrapHardwareBuffer(
+                                                screenshot.hardwareBuffer,
+                                                screenshot.colorSpace
+                                            )
+                                        } finally {
+                                            try { screenshot.hardwareBuffer.close() } catch (_: Exception) {}
+                                        }
                                         if (hwBmp == null) {
                                             if (cont.isActive) cont.resume(null)
                                             return
                                         }
-                                        val softBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                        hwBmp.recycle()
+                                        val softBmp = try {
+                                            hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                        } finally {
+                                            try { hwBmp.recycle() } catch (_: Exception) {}
+                                        }
                                         if (cont.isActive) cont.resume(softBmp)
                                     } catch (_: Exception) {
                                         if (cont.isActive) cont.resume(null)
@@ -2696,6 +2855,12 @@ class AgentAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val overlay = OverlayService.instance
         overlay?.setHiddenForCapture(true, cropRect)
+        val effOverlay = effectsOverlay
+        val hidEffects = effOverlay?.isShowing() == true
+        if (hidEffects) {
+            effOverlay?.setScreenshotHidden(true)
+            delay(36L)
+        }
         return try {
             withTimeoutOrNull(2200L) {
             suspendCancellableCoroutine { cont ->
@@ -2706,17 +2871,23 @@ class AgentAccessibilityService : AccessibilityService() {
                         object : TakeScreenshotCallback {
                             override fun onSuccess(screenshot: ScreenshotResult) {
                                 try {
-                                    val hwBmp = Bitmap.wrapHardwareBuffer(
-                                        screenshot.hardwareBuffer,
-                                        screenshot.colorSpace
-                                    )
-                                    screenshot.hardwareBuffer.close()
+                                    val hwBmp = try {
+                                        Bitmap.wrapHardwareBuffer(
+                                            screenshot.hardwareBuffer,
+                                            screenshot.colorSpace
+                                        )
+                                    } finally {
+                                        try { screenshot.hardwareBuffer.close() } catch (_: Exception) {}
+                                    }
                                     if (hwBmp == null) {
                                         if (cont.isActive) cont.resume(null)
                                         return
                                     }
-                                    val softBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                    hwBmp.recycle()
+                                    val softBmp = try {
+                                        hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    } finally {
+                                        try { hwBmp.recycle() } catch (_: Exception) {}
+                                    }
 
                                     val rendered = ScreenVisionHelper.renderAnnotatedScreenshot(softBmp, cropRect)
                                     lastCapturedVisualSamples = rendered.samples
@@ -2740,6 +2911,7 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         } finally {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                if (hidEffects) effOverlay?.setScreenshotHidden(false)
                 overlay?.setHiddenForCapture(false)
             }
         }
@@ -2907,6 +3079,9 @@ class AgentAccessibilityService : AccessibilityService() {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
 
+        val origIsHint = target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
+        val origTextBeforeType = if (target != null && !origIsHint) target.text?.toString().orEmpty() else ""
+
         // Попытка 1: нативный ACTION_FOCUS + ACTION_SET_TEXT без слепого тапа по экрану
         target?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         var inserted = target?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
@@ -2941,6 +3116,10 @@ class AgentAccessibilityService : AccessibilityService() {
             "[TYPE] pkg=$pkg0 | editables=${allEditables.size} | target=${target?.viewIdResourceName ?: target?.className ?: "null"} (${tRect.left},${tRect.top}-${tRect.right},${tRect.bottom}) | ok=$inserted"
         )
         if (inserted) {
+            session.lastTypedOriginalText = origTextBeforeType
+            val afterNode = try { target?.refresh(); target } catch (_: Exception) { target }
+            val afterIsHint = afterNode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && afterNode.isShowingHintText
+            session.lastTypedResultText = if (afterNode != null && !afterIsHint) afterNode.text?.toString().orEmpty() else text
             delay(260)
             if (!isMessenger0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 target?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -2952,7 +3131,7 @@ class AgentAccessibilityService : AccessibilityService() {
     private fun findEditableChild(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? =
         UiTreeDumper.findEditableChild(node)
 
-    private suspend fun performSmartClick(nodeId: String, x: Int, y: Int) {
+    private suspend fun performSmartClick(nodeId: String, x: Int, y: Int): Boolean {
         val root = getActiveRootWindow()
         // 1. Авто-примагничивание к кнопке отправки после ввода текста
         if (lastTypedText.isNotEmpty() && root != null) {
@@ -2962,13 +3141,13 @@ class AgentAccessibilityService : AccessibilityService() {
                 sendNode.getBoundsInScreen(rect)
                 if (kotlin.math.abs(rect.centerX() - x) < 250 && kotlin.math.abs(rect.centerY() - y) < 250) {
                     val nativeOk = sendNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    hasSentMessageInTask = true
-                    AgentState.addDetailedOnly("[CLICK] magnet-send id=${sendNode.viewIdResourceName} desc=${sendNode.contentDescription} rect=${rect.left},${rect.top}-${rect.right},${rect.bottom} native=$nativeOk")
-                    if (!nativeOk) {
-                        dispatchGestureTapSuspend(rect.centerX(), rect.centerY())
+                    val tapOk = if (nativeOk) true else dispatchGestureTapSuspend(rect.centerX(), rect.centerY())
+                    AgentState.addDetailedOnly("[CLICK] magnet-send id=${sendNode.viewIdResourceName} desc=${sendNode.contentDescription} rect=${rect.left},${rect.top}-${rect.right},${rect.bottom} native=$nativeOk ok=$tapOk")
+                    if (tapOk) {
+                        hasSentMessageInTask = true
+                        lastTypedText = ""
                     }
-                    lastTypedText = ""
-                    return
+                    return tapOk
                 }
             }
         }
@@ -2996,7 +3175,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 mapped.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 if (mapped.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     AgentState.addDetailedOnly("[CLICK] native-edit $nodeId cls=${mapped.className} rect=${mRect.left},${mRect.top}-${mRect.right},${mRect.bottom}")
-                    return
+                    return true
                 }
             }
             var clickable: AccessibilityNodeInfo? = mapped
@@ -3018,14 +3197,13 @@ class AgentAccessibilityService : AccessibilityService() {
                         effectsOverlay?.showTap(mRect.centerX().toFloat(), mRect.centerY().toFloat())
                     }
                     AgentState.addDetailedOnly("[CLICK] native-node $nodeId cls=${clickable.className} id=${clickable.viewIdResourceName} desc=${clickable.contentDescription}")
-                    return
+                    return true
                 }
             }
             if (mRect.width() > 0 && mRect.height() > 0) {
                 val safeX = if (mRect.width() > 600 && mRect.centerX() < 320) 450 else mRect.centerX()
                 AgentState.addDetailedOnly("[CLICK] gesture-node $nodeId ($safeX,${mRect.centerY()}) rect=${mRect.left},${mRect.top}-${mRect.right},${mRect.bottom}")
-                dispatchGestureTapSuspend(safeX, mRect.centerY())
-                return
+                return dispatchGestureTapSuspend(safeX, mRect.centerY())
             }
             }
         }
@@ -3034,11 +3212,11 @@ class AgentAccessibilityService : AccessibilityService() {
         if (x <= 0 && y <= 0) {
             AgentState.addDetailedOnly("[CLICK] Пропущен некорректный клик (0,0) nodeId=$nodeId")
             forceNextVision = true
-            return
+            return false
         }
         AgentState.addDetailedOnly("[CLICK] gesture-raw ($x,$y) nodeId=$nodeId")
         forceNextVision = true
-        dispatchGestureTapSuspend(x, y)
+        return dispatchGestureTapSuspend(x, y)
     }
 
     private suspend fun dispatchGestureTapSuspend(x: Int, y: Int): Boolean {
@@ -3063,7 +3241,7 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dispatchGestureTap(x: Int, y: Int) {
+    private fun dispatchGestureTap(x: Int, y: Int): Boolean {
         OverlayService.instance?.peekScreenPoint(x, y, holdMs = 650L)
         effectsOverlay?.dimEdgeNear(x.toFloat(), y.toFloat())
         if (shouldShowCursorEffect()) effectsOverlay?.showTap(x.toFloat(), y.toFloat())
@@ -3085,6 +3263,7 @@ class AgentAccessibilityService : AccessibilityService() {
             OverlayService.instance?.setPassThrough(false)
             OverlayService.instance?.endPeekSoon()
         }
+        return dispatched
     }
 
     private fun findEditableNode(node: AccessibilityNodeInfo?, x: Int, y: Int): AccessibilityNodeInfo? =
@@ -3107,6 +3286,45 @@ class AgentAccessibilityService : AccessibilityService() {
         val sx2 = x2.coerceIn(24, (sw - 24).coerceAtLeast(24))
         val sy2 = y2.coerceIn(48, (sh - 48).coerceAtLeast(48))
         return intArrayOf(sx1, sy1, sx2, sy2)
+    }
+
+    private suspend fun performSwipeSuspend(x1: Int, y1: Int, x2: Int, y2: Int): Boolean {
+        val sc = sanitizeSwipeCoords(x1, y1, x2, y2)
+        val sx1 = sc[0]
+        val sy1 = sc[1]
+        val sx2 = sc[2]
+        val sy2 = sc[3]
+        val dx = sx2 - sx1
+        val dy = sy2 - sy1
+        val dir = buildString {
+            if (kotlin.math.abs(dy) > 60) append(if (dy < 0) "палец↑/скролл↓" else "палец↓/скролл↑")
+            if (kotlin.math.abs(dx) > 60) {
+                if (isNotEmpty()) append("+")
+                append(if (dx < 0) "влево" else "вправо")
+            }
+        }.ifEmpty { "короткий" }
+        AgentState.addDetailedOnly("[SWIPE] ($sx1,$sy1)->($sx2,$sy2) dx=$dx dy=$dy [$dir]")
+        if (shouldShowCursorEffect()) effectsOverlay?.showSwipe(sx1.toFloat(), sy1.toFloat(), sx2.toFloat(), sy2.toFloat(), 320L)
+        val overlay = OverlayService.instance
+        val needPass = overlay?.intersectsSegment(sx1, sy1, sx2, sy2) == true
+        if (needPass) overlay?.peekScreenSegment(sx1, sy1, sx2, sy2, holdMs = 750L)
+        effectsOverlay?.dimEdgeNear(sx1.toFloat(), sy1.toFloat())
+        if (needPass) overlay?.setPassThroughSync(true)
+        return try {
+            val path = Path().apply {
+                moveTo(sx1.toFloat(), sy1.toFloat())
+                lineTo(sx2.toFloat(), sy2.toFloat())
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 300))
+                .build()
+            dispatchGestureSuspend(gesture, timeoutMs = 2200L)
+        } finally {
+            if (needPass) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                overlay?.setPassThroughSync(false)
+                overlay?.endPeekSoon()
+            }
+        }
     }
 
     private fun performSwipe(x1: Int, y1: Int, x2: Int, y2: Int) {
@@ -3200,18 +3418,19 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
 
                 var browserRoot: AccessibilityNodeInfo? = null
-                repeat(20) {
+                for (waitTick in 0 until 20) {
                     if (!isActive || !isGhostEasterEggRunning) return@launch
                     val r = getActiveRootWindow()
                     val pkg = r?.packageName?.toString().orEmpty()
                     if (r != null && pkg != packageName && isBrowserPackage(pkg)) {
                         browserRoot = r
-                        return@repeat
+                        break
                     }
                     delay(200L)
                 }
-
+                if (!isActive || !isGhostEasterEggRunning) return@launch
                 delay(380L)
+                if (!isActive || !isGhostEasterEggRunning) return@launch
                 val rootWin = getActiveRootWindow() ?: browserRoot
                 val (_, sh) = getRealScreenSize()
                 var targetEdit: AccessibilityNodeInfo? = null

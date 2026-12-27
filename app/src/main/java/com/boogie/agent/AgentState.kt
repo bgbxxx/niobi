@@ -56,6 +56,7 @@ data class AgentAction(
 
 object AgentState {
     private val logLock = Any()
+    private val historyRevLock = Any()
     private const val MAX_DETAILED_LOG_LINES = 1200
     private const val MAX_ACTION_LOG_LINES = 600
     private val wsRegex = Regex("\\s+")
@@ -86,7 +87,9 @@ object AgentState {
     val historyRevision: StateFlow<Int> = _historyRevision
 
     fun notifyHistoryChanged() {
-        _historyRevision.value = _historyRevision.value + 1
+        synchronized(historyRevLock) {
+            _historyRevision.value = _historyRevision.value + 1
+        }
     }
 
     @Volatile var currentGoal: String = ""
@@ -101,11 +104,13 @@ object AgentState {
     @Volatile var pendingCapturedKey: String = ""
     @Volatile var isKeyProvisioningActive: Boolean = false
     val actionLog = mutableListOf<String>()
+    private val modelActionLog = mutableListOf<String>()
     val detailedActionLog = mutableListOf<String>()
     @Volatile var lastExecutedAction: AgentAction? = null
     @Volatile var stepCount = 0
     @Volatile var lastUsedModel: String = ""
     @Volatile var taskStartedAtMs: Long = 0L
+    @Volatile private var taskStartedElapsedMs: Long = 0L
     @Volatile var windowMode: WindowMode = WindowMode.NATIVE_RECENTS
     @Volatile var hideWaitsInReport: Boolean = false
     val isMiniWindowMode: Boolean
@@ -152,9 +157,10 @@ object AgentState {
     fun getActionLogSnapshot(): List<String> = synchronized(logLock) { actionLog.toList() }
 
     fun getActionLogTail(limit: Int): List<String> = synchronized(logLock) {
-        if (limit <= 0 || actionLog.isEmpty()) emptyList()
-        else if (actionLog.size <= limit) actionLog.toList()
-        else actionLog.subList(actionLog.size - limit, actionLog.size).toList()
+        val src = if (modelActionLog.isNotEmpty()) modelActionLog else actionLog
+        if (limit <= 0 || src.isEmpty()) emptyList()
+        else if (src.size <= limit) src.toList()
+        else src.subList(src.size - limit, src.size).toList()
     }
 
     fun getDetailedLogSnapshot(): String = synchronized(logLock) {
@@ -172,11 +178,19 @@ object AgentState {
             _detailedLogs.value = detailedActionLog.toList()
 
             val isWait = isWaitLogEntry(entry)
+            val low = entry.trim().lowercase()
+            if (isWait && modelActionLog.lastOrNull()?.let { isWaitLogEntry(it) } == true) {
+                if (low.startsWith("жду ответа в чате") || low.startsWith("жду и наблюдаю")) {
+                    modelActionLog[modelActionLog.lastIndex] = entry
+                }
+            } else {
+                modelActionLog.add(entry)
+                if (modelActionLog.size > MAX_ACTION_LOG_LINES) modelActionLog.removeAt(0)
+            }
             if (isWait && hideWaitsInReport) {
                 return
             }
             if (isWait && actionLog.lastOrNull()?.let { isWaitLogEntry(it) } == true) {
-                val low = entry.trim().lowercase()
                 if (low.startsWith("жду ответа в чате") || low.startsWith("жду и наблюдаю")) {
                     actionLog[actionLog.lastIndex] = entry
                     _logs.value = actionLog.toList()
@@ -206,7 +220,11 @@ object AgentState {
         suggestedChatPrompt: String = ""
     ) {
         val snapshot = getDetailedLogSnapshot()
-        val elapsed = if (taskStartedAtMs > 0L) (System.currentTimeMillis() - taskStartedAtMs).coerceAtLeast(0L) else 0L
+        val elapsed = when {
+            taskStartedElapsedMs > 0L -> (android.os.SystemClock.elapsedRealtime() - taskStartedElapsedMs).coerceAtLeast(0L)
+            taskStartedAtMs > 0L -> (System.currentTimeMillis() - taskStartedAtMs).coerceAtLeast(0L)
+            else -> 0L
+        }
         _finalReport.value = TaskReport(
             report = report,
             detailedLogs = snapshot,
@@ -249,6 +267,7 @@ object AgentState {
         attachedFiles = emptyList()
         synchronized(logLock) {
             actionLog.clear()
+            modelActionLog.clear()
             detailedActionLog.clear()
             _logs.value = emptyList()
             _detailedLogs.value = emptyList()
@@ -257,6 +276,7 @@ object AgentState {
         stepCount = 0
         lastUsedModel = ""
         taskStartedAtMs = System.currentTimeMillis()
+        taskStartedElapsedMs = android.os.SystemClock.elapsedRealtime()
         _pendingAction.value = null
         _finalReport.value = null
         NotificationWatchdog.reset()

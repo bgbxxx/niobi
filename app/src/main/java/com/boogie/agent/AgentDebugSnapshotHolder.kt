@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class AgentDebugSnapshot(
@@ -27,6 +28,7 @@ object AgentDebugSnapshotHolder {
         private set
 
     private var pendingJob: Job? = null
+    private val captureGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun isCaptureScheduled(): Boolean = pendingJob?.isActive == true
 
@@ -37,11 +39,14 @@ object AgentDebugSnapshotHolder {
     ): Boolean {
         if (AgentAccessibilityService.instance == null) return false
         val appCtx = context.applicationContext
+        val myGen = captureGen.incrementAndGet()
         pendingJob?.cancel()
         pendingJob = scope.launch {
             delay(delaySec.coerceIn(1, 10) * 1000L)
+            if (!isActive || captureGen.get() != myGen) return@launch
             val svc = AgentAccessibilityService.instance
             val snap = svc?.captureDebugSnapshot()
+            if (!isActive || captureGen.get() != myGen) return@launch
             if (snap != null) {
                 latest = snap
                 NiobiEventBus.emit(
@@ -50,6 +55,7 @@ object AgentDebugSnapshotHolder {
                 )
             }
             mainHandler.post {
+                if (captureGen.get() != myGen) return@post
                 val msg = if (snap != null) {
                     "Снимок агента готов (${snap.nodeCount} нод) — вернись в dev settings"
                 } else {
@@ -63,6 +69,7 @@ object AgentDebugSnapshotHolder {
     }
 
     fun clear() {
+        captureGen.incrementAndGet()
         pendingJob?.cancel()
         pendingJob = null
         latest = null

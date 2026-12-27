@@ -45,7 +45,16 @@ class AgentEffectsOverlay(private val context: Context) {
     }
 
     fun setScreenshotHidden(hidden: Boolean) {
-        screenshotHidden = false
+        screenshotHidden = hidden
+        mainHandler.post {
+            val v = effectView ?: return@post
+            v.setCaptureDim(hidden)
+            if (hidden) {
+                v.visibility = View.INVISIBLE
+            } else if (active && !destroyed) {
+                v.visibility = View.VISIBLE
+            }
+        }
     }
 
     fun dimEdgeNear(x: Float, y: Float, holdMs: Long = 680L) {
@@ -73,11 +82,12 @@ class AgentEffectsOverlay(private val context: Context) {
             if (d < minDist) minDist = d
         }
         if (minDist < 22f) {
+            val shortDur = 80L
             mainHandler.post {
                 ensureAttached()
-                effectView?.dispatchMove(x, y, 70L)
+                effectView?.dispatchMove(x, y, shortDur)
             }
-            return 0L
+            return shortDur
         }
         val durMs = (105L + (minDist / 10.5f).toLong()).coerceIn(115L, 210L)
         mainHandler.post {
@@ -140,7 +150,7 @@ class AgentEffectsOverlay(private val context: Context) {
     private fun ensureAttached() {
         if (destroyed) return
         if (attached && effectView != null) {
-            effectView?.visibility = View.VISIBLE
+            effectView?.visibility = if (screenshotHidden) View.INVISIBLE else View.VISIBLE
             return
         }
         try {
@@ -169,7 +179,10 @@ class AgentEffectsOverlay(private val context: Context) {
             wm.addView(view, lp)
             effectView = view
             attached = true
-            if (screenshotHidden) view.setCaptureDim(true)
+            if (screenshotHidden) {
+                view.setCaptureDim(true)
+                view.visibility = View.INVISIBLE
+            }
         } catch (_: Exception) {
             attached = false
             effectView = null
