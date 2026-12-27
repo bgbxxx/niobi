@@ -351,6 +351,26 @@ object GeminiChatClient {
         RegexOption.IGNORE_CASE
     )
     private val SELF_TOPIC_REGEX = Regex("(ниоби|niobi|пасхалк|easter)", RegexOption.IGNORE_CASE)
+    private val HALLUCINATED_CATEGORY_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z0-9_])(?:игр[аеуыо]?|фильм[аеуыо]?|сериал[аеуыо]?|книг[аеуи]?|песн[яеюи]|аниме|мультфильм\w*|game|movie|anime)(?![А-Яа-яЁёA-Za-z0-9_])""", RegexOption.IGNORE_CASE)
+
+    private fun isGeminiGoogleSearchCoolingDown(prefs: PrefsManager): Boolean {
+        val now = System.currentTimeMillis()
+        val keys = prefs.getProviderKeysList(AiProvider.GEMINI)
+        if (keys.isEmpty()) return true
+        val allVertex = keys.all { GeminiKeyValidator.isVertexOnlyKey(it) }
+        val bucket = if (allVertex) "vertex|*" else "aistudio|*"
+        return (searchDisabledUntilMs[bucket] ?: 0L) > now
+    }
+
+    private fun chooseSafeSearchQuery(routerQuery: String, cleanUserQuestion: String): String {
+        val cleanUser = cleanUserQuestion.trim().take(180)
+        val rq = routerQuery.trim().take(180)
+        if (rq.isEmpty()) return cleanUser
+        val routerInventedCategory = HALLUCINATED_CATEGORY_REGEX.containsMatchIn(rq) &&
+            !HALLUCINATED_CATEGORY_REGEX.containsMatchIn(cleanUser)
+        if (routerInventedCategory) return cleanUser
+        return rq
+    }
 
     private fun buildWebFallbackSummary(searchQuery: String, webResp: WebSearchResponse): String {
         return buildString {
@@ -396,8 +416,9 @@ object GeminiChatClient {
             return res.copy(detailedLogs = "$rLog\n${res.detailedLogs.trimEnd()}")
         }
 
-        // Проактивный поиск в 1 проход для внешних провайдеров (по решению роутера или эвристике)
-        val shouldProactiveSearch = primaryProv != AiProvider.GEMINI &&
+        // Проактивный поиск в 1 проход для внешних провайдеров И для Gemini, когда google_search на кулдауне
+        val geminiSearchCooling = primaryProv == AiProvider.GEMINI && isGeminiGoogleSearchCoolingDown(prefs)
+        val shouldProactiveSearch = (primaryProv != AiProvider.GEMINI || geminiSearchCooling) &&
             attachments.isEmpty() &&
             !SELF_TOPIC_REGEX.containsMatchIn(cleanUserQuestion) &&
             (routePlan.needSearch || (cleanUserQuestion.length in 5..220 && PROACTIVE_WEB_REGEX.containsMatchIn(cleanUserQuestion)))
@@ -405,9 +426,10 @@ object GeminiChatClient {
         if (shouldProactiveSearch) {
             val preLogs = StringBuilder()
             if (routeLogs.isNotEmpty()) preLogs.append(routeLogs.toString())
-            val searchQuery = routePlan.searchQuery.ifBlank { cleanUserQuestion }.take(180)
-            preLogs.appendLine("[${ts()}] [WEB-SEARCH] Поиск в 1 проход (${primaryProv.shortName}) -> «$searchQuery»")
-            NiobiEventBus.emit(NiobiLogTag.SEARCH, "Поиск в 1 проход (${primaryProv.shortName}) -> «$searchQuery»")
+            val searchQuery = chooseSafeSearchQuery(routePlan.searchQuery, cleanUserQuestion)
+            val reasonLabel = if (geminiSearchCooling) "${primaryProv.shortName}/search-cooldown" else primaryProv.shortName
+            preLogs.appendLine("[${ts()}] [WEB-SEARCH] Поиск в 1 проход ($reasonLabel) -> «$searchQuery»")
+            NiobiEventBus.emit(NiobiLogTag.SEARCH, "Поиск в 1 проход ($reasonLabel) -> «$searchQuery»")
             withContext(Dispatchers.Main) {
                 onDelta("${CloudRevealController.BREATHE_MARK_STR}Ищу в интернете…")
             }
@@ -439,7 +461,7 @@ object GeminiChatClient {
                     attachments = attachments,
                     onDelta = onDelta,
                     allowClientWebSearch = false,
-                    routePlan = routePlan.copy(needSearch = false)
+                    routePlan = routePlan.copy(needSearch = false, thinkLevel = routePlan.thinkLevel.coerceAtMost(1))
                 )
                 val mergedLogs = buildString {
                     append(preLogs.toString().trimEnd())
@@ -539,7 +561,8 @@ object GeminiChatClient {
             userPrompt = augmentedPrompt,
             attachments = attachments,
             onDelta = onDelta,
-            allowClientWebSearch = false
+            allowClientWebSearch = false,
+            routePlan = routePlan.copy(needSearch = false, thinkLevel = routePlan.thinkLevel.coerceAtMost(1))
         )
 
         val mergedLogs = buildString {
@@ -1238,13 +1261,28 @@ object GeminiChatClient {
                                     return@use
                                 }
                                 if (attemptSearch && (code == 400 || code == 403 || code == 429)) {
+                                    val canFastHandOffToWebSearch = allowClientWebSearch &&
+                                        (routePlan.needSearch || WEB_HINT_REGEX.containsMatchIn(pTrim))
                                     if (code == 400) {
-                                        log("[CHAT-SEARCH] $effModel вернула HTTP 400 с google_search — повторяю без поиска")
                                         modelAllowsSearch = false
                                         searchFailedThisRequest = true
                                         attemptSearch = false
                                         fellBackFromSearch = true
-                                        retryWithoutSearch = true
+                                        if (canFastHandOffToWebSearch) {
+                                            val directQ = chooseSafeSearchQuery(routePlan.searchQuery, pTrim)
+                                            log("[CHAT-SEARCH] $effModel вернула HTTP 400 с google_search — сразу перехожу на внешний веб-поиск")
+                                            retryWithoutSearch = false
+                                            gotReply = DirectChatResult(
+                                                reply = "[[WEB_SEARCH: $directQ]]",
+                                                detailedLogs = logBuf.toString(),
+                                                isError = false,
+                                                providerName = "Gemini",
+                                                modelUsed = effModel
+                                            )
+                                        } else {
+                                            log("[CHAT-SEARCH] $effModel вернула HTTP 400 с google_search — повторяю без поиска")
+                                            retryWithoutSearch = true
+                                        }
                                         return@use
                                     }
                                     if (code == 429) {
@@ -1264,9 +1302,22 @@ object GeminiChatClient {
                                                 searchDisabledUntilMs[globalSearchBucket] ?: 0L,
                                                 now429 + SEARCH_COOLDOWN_MS
                                             )
-                                            log("[CHAT-SEARCH] $effModel вернула 2x HTTP 429 с google_search — отключаю поиск Google на 30 мин, повторяю без поиска")
                                             attemptSearch = false
-                                            retryWithoutSearch = true
+                                            if (canFastHandOffToWebSearch) {
+                                                val directQ = chooseSafeSearchQuery(routePlan.searchQuery, pTrim)
+                                                log("[CHAT-SEARCH] $effModel вернула 2x HTTP 429 с google_search — отключаю поиск Google на 30 мин и сразу перехожу на внешний веб-поиск")
+                                                retryWithoutSearch = false
+                                                gotReply = DirectChatResult(
+                                                    reply = "[[WEB_SEARCH: $directQ]]",
+                                                    detailedLogs = logBuf.toString(),
+                                                    isError = false,
+                                                    providerName = "Gemini",
+                                                    modelUsed = effModel
+                                                )
+                                            } else {
+                                                log("[CHAT-SEARCH] $effModel вернула 2x HTTP 429 с google_search — отключаю поиск Google на 30 мин, повторяю без поиска")
+                                                retryWithoutSearch = true
+                                            }
                                         } else {
                                             log("[CHAT-SEARCH] $effModel вернула HTTP 429 на ключе #${keyIdx + 1} — пробую следующий ключ с google_search")
                                         }
