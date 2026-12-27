@@ -405,10 +405,19 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
         scenariosSubTv = sSub!!
+        val assistChatSearchSwitch = Md3eSwitchRow(
+            this, pal,
+            "Поиск в переключателе чатов",
+            prefs.assistChatSearchEnabled,
+            subtitle = "Показывает строку поиска в списке чатов оверлея помощника"
+        ).apply {
+            setOnCheckedChangeListener { _, checked -> prefs.assistChatSearchEnabled = checked }
+        }
         behaviorGroup.addView(autoSendSwitch)
         behaviorGroup.addView(hideWaitsSwitch)
         behaviorGroup.addView(showScenariosSwitch)
         behaviorGroup.addView(scenariosEditRow)
+        behaviorGroup.addView(assistChatSearchSwitch)
         Md3eStyle.applySegmentedGroup(behaviorGroup, surfaceContainer, density)
         content.addView(behaviorGroup)
 
@@ -915,6 +924,7 @@ class SettingsActivity : AppCompatActivity() {
                 autoSendSwitch.isChecked = prefs.autoSendMessages
                 hideWaitsSwitch.isChecked = prefs.hideWaitsInReport
                 showScenariosSwitch.isChecked = prefs.showAgentScenarios
+                assistChatSearchSwitch.isChecked = prefs.assistChatSearchEnabled
                 scenariosSubTv.text = formatScenariosSubtitle()
                 selectedThinkingMode = prefs.thinkingMode.takeIf { it in listOf("auto", "always", "off") } ?: "auto"
                 thinkGroup.selectById(selectedThinkingMode, animate = false, notify = false)

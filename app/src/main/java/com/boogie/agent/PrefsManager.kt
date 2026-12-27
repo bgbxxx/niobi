@@ -20,6 +20,7 @@ class PrefsManager(context: Context) {
         private const val KEY_ACTIVE_CUSTOM_ID = "active_custom_endpoint_id"
         private const val KEY_AGENT_SCENARIOS_JSON = "agent_scenarios_json"
         private const val KEY_SHOW_AGENT_SCENARIOS = "show_agent_scenarios"
+        private const val KEY_ASSIST_CHAT_SEARCH_ENABLED = "assist_chat_search_enabled"
         val DEFAULT_AGENT_SCENARIOS = listOf(
             AgentScenario("Погода в ExteraGram", "Зайди в Chrome, найди погоду на завтра, потом открой ExteraGram и напиши "),
             AgentScenario("Написать в ВК", "Открой ВКонтакте, найди диалог с  и напиши "),
@@ -579,6 +580,10 @@ class PrefsManager(context: Context) {
     var showAgentScenarios: Boolean
         get() = prefs.getBoolean(KEY_SHOW_AGENT_SCENARIOS, true)
         set(value) = prefs.edit().putBoolean(KEY_SHOW_AGENT_SCENARIOS, value).apply()
+
+    var assistChatSearchEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ASSIST_CHAT_SEARCH_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_ASSIST_CHAT_SEARCH_ENABLED, value).apply()
 
     fun getAgentScenarios(): List<AgentScenario> {
         if (!prefs.contains(KEY_AGENT_SCENARIOS_JSON)) return DEFAULT_AGENT_SCENARIOS
