@@ -78,7 +78,8 @@ data class ChatAttachment(
 object AttachmentManager {
     private const val MAX_RAW_IMPORT_BYTES = 18L * 1024L * 1024L
     private const val MAX_INLINE_BINARY_BYTES = 8L * 1024L * 1024L
-    private const val MAX_TEXT_CHARS_CHAT = 42_000
+    private const val MAX_TEXT_CHARS_CHAT = 450_000
+    private const val MAX_TEXT_CHARS_CHAT_HISTORY = 24_000
     private const val MAX_TEXT_CHARS_AGENT = 10_000
 
     private val textExtensions = setOf(
@@ -435,8 +436,9 @@ object AttachmentManager {
                 }
                 parts.add(JSONObject().put("text", "[Ранее прикреплённое изображение: ${att.name}]"))
             } else if (isTextLike(att.mimeType, att.name)) {
-                val (rawText, truncated) = readTextPrefix(f, MAX_TEXT_CHARS_CHAT)
-                val clipped = if (truncated) "$rawText\n...[обрезано до $MAX_TEXT_CHARS_CHAT симв.]" else rawText
+                val charLimit = if (includeInlineBinary) MAX_TEXT_CHARS_CHAT else MAX_TEXT_CHARS_CHAT_HISTORY
+                val (rawText, truncated) = readTextPrefix(f, charLimit)
+                val clipped = if (truncated) "$rawText\n...[обрезано до $charLimit симв.]" else rawText
                 val ext = att.name.substringAfterLast('.', "").lowercase(Locale.US)
                 parts.add(
                     JSONObject().put(
