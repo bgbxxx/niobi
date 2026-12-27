@@ -59,30 +59,45 @@ object ScreenVisionHelper {
         val srcR = srcL + srcW
         val srcB = srcT + srcH
 
-        val workBmp = if (isCropped) {
-            Bitmap.createBitmap(softBmp, srcL, srcT, srcW, srcH).also { softBmp.recycle() }
-        } else {
-            softBmp
-        }
-
+        var workBmp: Bitmap? = null
+        var rawScaled: Bitmap? = null
+        var scaled: Bitmap? = null
         var targetW = 720
-        var scale = targetW.toFloat() / srcW
-        var targetH = (srcH * scale).toInt().coerceAtLeast(1)
-        if (isCropped && targetH > 1360) {
-            scale = 1360f / srcH
-            targetH = 1360
-            targetW = (srcW * scale).toInt().coerceAtLeast(1)
+        var targetH = 1
+        var scale = 1f
+        val samples: VisualSampleGrid
+        try {
+            workBmp = if (isCropped) {
+                Bitmap.createBitmap(softBmp, srcL, srcT, srcW, srcH).also { softBmp.recycle() }
+            } else {
+                softBmp
+            }
+            scale = targetW.toFloat() / srcW
+            targetH = (srcH * scale).toInt().coerceAtLeast(1)
+            if (isCropped && targetH > 1360) {
+                scale = 1360f / srcH
+                targetH = 1360
+                targetW = (srcW * scale).toInt().coerceAtLeast(1)
+            }
+            rawScaled = Bitmap.createScaledBitmap(workBmp, targetW, targetH, true)
+            if (rawScaled !== workBmp) workBmp.recycle()
+            scaled = if (rawScaled.isMutable) {
+                rawScaled
+            } else {
+                rawScaled.copy(Bitmap.Config.ARGB_8888, true).also { rawScaled.recycle() }
+            }
+            samples = sampleVisualGrid(scaled, srcL, srcT, srcW, srcH)
+        } catch (t: Throwable) {
+            if (scaled != null && !scaled.isRecycled) scaled.recycle()
+            if (rawScaled != null && !rawScaled.isRecycled) rawScaled.recycle()
+            if (workBmp != null && !workBmp.isRecycled) workBmp.recycle()
+            if (!softBmp.isRecycled) softBmp.recycle()
+            throw t
         }
-        val rawScaled = Bitmap.createScaledBitmap(workBmp, targetW, targetH, true)
-        if (rawScaled !== workBmp) workBmp.recycle()
-        val scaled = if (rawScaled.isMutable) {
-            rawScaled
-        } else {
-            rawScaled.copy(Bitmap.Config.ARGB_8888, true).also { rawScaled.recycle() }
-        }
-        val samples = sampleVisualGrid(scaled, srcL, srcT, srcW, srcH)
+        val scaledBmp = scaled!!
+        try {
 
-        val canvas = Canvas(scaled)
+        val canvas = Canvas(scaledBmp)
         val linePaint = Paint().apply {
             color = Color.argb(95, 255, 55, 95)
             strokeWidth = 1.2f
@@ -148,11 +163,13 @@ object ScreenVisionHelper {
         }
 
         val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 70, baos)
-        scaled.recycle()
+        scaledBmp.compress(Bitmap.CompressFormat.JPEG, 70, baos)
         val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
         NiobiEventBus.recordVisionFrame(b64, cropLog ?: "Снимок ${targetW}×${targetH}")
         return RenderedScreenshot(b64, samples, cropLog)
+        } finally {
+            if (!scaledBmp.isRecycled) scaledBmp.recycle()
+        }
     }
 
     fun sampleVisualGrid(

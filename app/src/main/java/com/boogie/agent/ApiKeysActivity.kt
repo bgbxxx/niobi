@@ -55,6 +55,8 @@ class ApiKeysActivity : AppCompatActivity() {
     private var selectedProvider: AiProvider = AiProvider.GEMINI
     private var selectedSearchProvider: SearchProvider = SearchProvider.TAVILY
     private var awaitingSearchClipboardProvider: SearchProvider? = null
+    private var awaitingAiClipboardProvider: AiProvider? = null
+    private var suppressClipboardFocusOnce: Boolean = false
 
     private var modeSwitchGroup: Md3eConnectedGroup? = null
     private var contentRef: LinearLayout? = null
@@ -96,11 +98,18 @@ class ApiKeysActivity : AppCompatActivity() {
 
         if (savedInstanceState != null) {
             isSearchTab = savedInstanceState.getBoolean("state_is_search_tab", isSearchTab)
+            isListExpanded = savedInstanceState.getBoolean("state_list_expanded", isListExpanded)
+            savedInstanceState.getString("state_ai_prov_id")?.let {
+                selectedProvider = AiProvider.fromId(it)
+            }
             savedInstanceState.getString("state_search_prov_id")?.let {
                 selectedSearchProvider = SearchProvider.fromId(it)
             }
             savedInstanceState.getString("state_awaiting_search_prov")?.let {
                 awaitingSearchClipboardProvider = SearchProvider.fromId(it)
+            }
+            savedInstanceState.getString("state_awaiting_ai_prov")?.let {
+                awaitingAiClipboardProvider = AiProvider.fromId(it)
             }
         }
 
@@ -542,9 +551,14 @@ class ApiKeysActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean("state_is_search_tab", isSearchTab)
+        outState.putBoolean("state_list_expanded", isListExpanded)
+        outState.putString("state_ai_prov_id", selectedProvider.id)
         outState.putString("state_search_prov_id", selectedSearchProvider.id)
         awaitingSearchClipboardProvider?.let {
             outState.putString("state_awaiting_search_prov", it.id)
+        }
+        awaitingAiClipboardProvider?.let {
+            outState.putString("state_awaiting_ai_prov", it.id)
         }
     }
 
@@ -561,13 +575,22 @@ class ApiKeysActivity : AppCompatActivity() {
         refreshUi()
     }
 
+    override fun onStop() {
+        suppressClipboardFocusOnce = false
+        super.onStop()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             consumePendingCapturedKey()
+            if (suppressClipboardFocusOnce) {
+                suppressClipboardFocusOnce = false
+                return
+            }
             if (awaitingSearchClipboardProvider != null) {
                 tryImportSearchFromClipboard()
-            } else if (pendingClipboardCheckFromIntent || AgentState.awaitingClipboardKey) {
+            } else if (pendingClipboardCheckFromIntent || AgentState.awaitingClipboardKey || awaitingAiClipboardProvider != null) {
                 pendingClipboardCheckFromIntent = false
                 tryImportFromClipboard()
             }
@@ -616,6 +639,7 @@ class ApiKeysActivity : AppCompatActivity() {
         if (captured.isEmpty()) return
         AgentState.pendingCapturedKey = ""
         AgentState.awaitingClipboardKey = false
+        awaitingAiClipboardProvider = null
         AgentState.isKeyProvisioningActive = false
         if (captured.startsWith("AIza") || captured.startsWith("AQ.")) {
             isSearchTab = false
@@ -652,27 +676,33 @@ class ApiKeysActivity : AppCompatActivity() {
     }
 
     private fun tryImportFromClipboard() {
+        val targetProv = awaitingAiClipboardProvider ?: selectedProvider
         val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val clip = cm.primaryClip ?: return
         val buf = StringBuilder()
         for (i in 0 until clip.itemCount) {
             clip.getItemAt(i)?.coerceToText(this)?.let { buf.appendLine(it.toString()) }
         }
-        val extracted = selectedProvider.extractKeysFromText(buf.toString())
-        val existing = prefs.getProviderKeysList(selectedProvider).toSet()
+        val extracted = targetProv.extractKeysFromText(buf.toString())
+        val existing = prefs.getProviderKeysList(targetProv).toSet()
         val fresh = extracted.filter { it !in existing }
 
         if (fresh.isNotEmpty()) {
             AgentState.awaitingClipboardKey = false
+            awaitingAiClipboardProvider = null
+            isSearchTab = false
+            selectedProvider = targetProv
             if (AgentState.status.value == Status.PROVISIONING_KEY) {
                 AgentState.setStatus(Status.IDLE, "Готов к работе")
             }
-            addKeysAndValidate(fresh, sourceLabel = "Буфер обмена")
+            addKeysAndValidate(fresh, sourceLabel = "Буфер обмена", targetProvider = targetProv)
         } else if (extracted.isNotEmpty()) {
             AgentState.awaitingClipboardKey = false
-            Toast.makeText(this, "Скопированный ключ уже есть в списке", Toast.LENGTH_SHORT).show()
+            awaitingAiClipboardProvider = null
+            Toast.makeText(this, "Скопированный ключ ${targetProv.shortName} уже есть в списке", Toast.LENGTH_SHORT).show()
         } else if (AgentState.status.value != Status.PROVISIONING_KEY) {
             AgentState.awaitingClipboardKey = false
+            awaitingAiClipboardProvider = null
         }
     }
 
@@ -700,6 +730,7 @@ class ApiKeysActivity : AppCompatActivity() {
         if (AgentState.isKeyProvisioningActive || AgentState.status.value == Status.PROVISIONING_KEY) {
             AgentAccessibilityService.instance?.stopKeyProvisioning()
             AgentState.awaitingClipboardKey = false
+            awaitingAiClipboardProvider = null
             Toast.makeText(this, "Автополучение остановлено", Toast.LENGTH_SHORT).show()
             updateAutoButtonState()
             return
@@ -710,6 +741,7 @@ class ApiKeysActivity : AppCompatActivity() {
                 Toast.makeText(this, "Для «Свой API» укажи Base URL выше и добавь ключ кнопкой «+ Вручную»", Toast.LENGTH_LONG).show()
                 return
             }
+            awaitingAiClipboardProvider = selectedProvider
             AgentState.awaitingClipboardKey = true
             try {
                 val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(selectedProvider.keysPageUrl)).apply {
@@ -723,6 +755,7 @@ class ApiKeysActivity : AppCompatActivity() {
                 ).show()
             } catch (_: Exception) {
                 AgentState.awaitingClipboardKey = false
+                awaitingAiClipboardProvider = null
                 Toast.makeText(this, "Не удалось открыть браузер", Toast.LENGTH_SHORT).show()
             }
             return
@@ -759,6 +792,7 @@ class ApiKeysActivity : AppCompatActivity() {
             }
             svc.startKeyProvisioning(browserAlreadyOpened = openedFromUi)
         } else {
+            awaitingAiClipboardProvider = AiProvider.GEMINI
             AgentState.awaitingClipboardKey = true
             try {
                 val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(selectedProvider.keysPageUrl)).apply {
@@ -772,6 +806,7 @@ class ApiKeysActivity : AppCompatActivity() {
                 ).show()
             } catch (_: Exception) {
                 AgentState.awaitingClipboardKey = false
+                awaitingAiClipboardProvider = null
                 Toast.makeText(this, "Не удалось открыть браузер", Toast.LENGTH_SHORT).show()
             }
         }
@@ -829,8 +864,8 @@ class ApiKeysActivity : AppCompatActivity() {
         }
     }
 
-    private fun addKeysAndValidate(candidates: List<String>, sourceLabel: String) {
-        val prov = selectedProvider
+    private fun addKeysAndValidate(candidates: List<String>, sourceLabel: String, targetProvider: AiProvider = selectedProvider) {
+        val prov = targetProvider
         val minLen = if (prov == AiProvider.CUSTOM) 4 else 16
         val current = prefs.getProviderKeysList(prov).toMutableList()
         val added = mutableListOf<String>()
@@ -1100,7 +1135,12 @@ class ApiKeysActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(9) }
                 setOnClickListener {
-                    if (sp != null) awaitingSearchClipboardProvider = sp
+                    if (sp != null) {
+                        awaitingSearchClipboardProvider = sp
+                    } else {
+                        awaitingAiClipboardProvider = selectedProvider
+                        AgentState.awaitingClipboardKey = true
+                    }
                     try {
                         startActivity(
                             Intent(Intent.ACTION_VIEW, Uri.parse(keysUrl)).apply {
@@ -1108,7 +1148,12 @@ class ApiKeysActivity : AppCompatActivity() {
                             }
                         )
                     } catch (_: Exception) {
-                        if (sp != null) awaitingSearchClipboardProvider = null
+                        if (sp != null) {
+                            awaitingSearchClipboardProvider = null
+                        } else {
+                            awaitingAiClipboardProvider = null
+                            AgentState.awaitingClipboardKey = false
+                        }
                         Toast.makeText(this@ApiKeysActivity, "Не удалось открыть браузер", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -1209,6 +1254,7 @@ class ApiKeysActivity : AppCompatActivity() {
 
         dialog = AlertDialog.Builder(this).setView(scrollWrap).create()
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        suppressClipboardFocusOnce = true
         dialog.show()
     }
 
@@ -2175,6 +2221,7 @@ class ApiKeysActivity : AppCompatActivity() {
 
         dialog = AlertDialog.Builder(this).setView(scrollWrap).create()
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        suppressClipboardFocusOnce = true
         dialog.show()
     }
 }

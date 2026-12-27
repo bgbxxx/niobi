@@ -972,6 +972,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     if (bmp != null) AssistScreenshotHolder.put(bmp)
                 }
             }
+            if (isFinishing || isDestroyed) return@launch
             if (bmp == null) {
                 Toast.makeText(
                     this@AssistOverlayActivity,
@@ -1024,8 +1025,11 @@ class AssistOverlayActivity : AppCompatActivity() {
                     val b = ((selRect.bottom + pad) * sy).toInt().coerceIn(t + 1, bmp.height)
                     val crop = Bitmap.createBitmap(bmp, l, t, r - l, b - t)
                     val tmp = File(cacheDir, "assist_crop_${System.currentTimeMillis()}.jpg")
-                    tmp.outputStream().use { out -> crop.compress(Bitmap.CompressFormat.JPEG, 90, out) }
-                    crop.recycle()
+                    try {
+                        tmp.outputStream().use { out -> crop.compress(Bitmap.CompressFormat.JPEG, 90, out) }
+                    } finally {
+                        if (!crop.isRecycled) crop.recycle()
+                    }
                     AttachmentManager.importCameraFile(this@AssistOverlayActivity, tmp)
                 } catch (_: Exception) { null }
             }

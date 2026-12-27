@@ -394,6 +394,7 @@ class OverlayService : Service() {
                 val glideDy = (velY * 95f).toInt().coerceIn(-dp(110), dp(110))
                 animateSettle(pendingWinX + glideDx, pendingWinY + glideDy)
             }
+            syncPassThroughFlagsOnMain()
             if (pendingUiRefresh) {
                 pendingUiRefresh = false
                 applyUiStateFn?.invoke()
@@ -879,6 +880,7 @@ class OverlayService : Service() {
             isEditingGoal = false
             goalEditBox.visibility = View.GONE
             setOverlayFocusable(false)
+            syncPassThroughFlagsOnMain()
             if (triggerRefresh) {
                 applyUiStateFn?.invoke()
             }
@@ -1126,18 +1128,11 @@ class OverlayService : Service() {
         return r.intersects(minOf(x1, x2), minOf(y1, y2), maxOf(x1, x2) + 1, maxOf(y1, y2) + 1)
     }
 
-    private fun applyPassThroughOnMain(passThrough: Boolean): Boolean {
+    private fun syncPassThroughFlagsOnMain(): Boolean {
         val view = overlayView ?: return false
         val lp = overlayParams ?: return false
         if (!view.isAttachedToWindow) return false
-        if (passThrough) {
-            if (isDragging || isEditingGoal) return false
-            passThroughCount++
-        } else {
-            passThroughCount = (passThroughCount - 1).coerceAtLeast(0)
-            if (passThroughCount > 0) return false
-        }
-        val wantPass = passThroughCount > 0
+        val wantPass = passThroughCount > 0 && !isDragging && !isEditingGoal
         val currentlyPass = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
         if (currentlyPass == wantPass) return false
         return try {
@@ -1146,6 +1141,15 @@ class OverlayService : Service() {
             windowManager.updateViewLayout(view, lp)
             true
         } catch (_: Exception) { false }
+    }
+
+    private fun applyPassThroughOnMain(passThrough: Boolean): Boolean {
+        if (passThrough) {
+            passThroughCount++
+        } else {
+            passThroughCount = (passThroughCount - 1).coerceAtLeast(0)
+        }
+        return syncPassThroughFlagsOnMain()
     }
 
     fun setPassThrough(passThrough: Boolean) {
@@ -1234,7 +1238,6 @@ class OverlayService : Service() {
         val currentlyNotFocusable = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
         if (currentlyNotFocusable == !focusable) return
         try {
-            if (focusable) passThroughCount = 0
             lp.flags = if (focusable) {
                 (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) and
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()

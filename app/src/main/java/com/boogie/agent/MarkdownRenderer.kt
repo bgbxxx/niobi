@@ -981,6 +981,16 @@ object MarkdownRenderer {
         return ssb
     }
 
+    private fun hasEvenPrecedingBackslashes(line: String, index: Int): Boolean {
+        var count = 0
+        var k = index - 1
+        while (k >= 0 && line[k] == '\\') {
+            count++
+            k--
+        }
+        return count % 2 == 0
+    }
+
     private fun findClosingDollar(line: String, from: Int): Int {
         var j = from
         val n = line.length
@@ -1373,9 +1383,9 @@ object MarkdownRenderer {
         return ssb
     }
 
-    fun formatInlineSpan(line: String, pal: ExpressivePalette): SpannableStringBuilder {
+    fun formatInlineSpan(line: String, pal: ExpressivePalette, depth: Int = 0): SpannableStringBuilder {
         val ssb = SpannableStringBuilder()
-        if (isLikelySymbolicOrCipherLine(line)) {
+        if (depth > 12 || isLikelySymbolicOrCipherLine(line)) {
             ssb.append(line)
             return ssb
         }
@@ -1474,7 +1484,7 @@ object MarkdownRenderer {
                     continue
                 }
             }
-            if (line[i] == '$' && (i == 0 || line[i - 1] != '\\') && (i + 1 >= n || line[i + 1] != '$')) {
+            if (line[i] == '$' && hasEvenPrecedingBackslashes(line, i) && (i + 1 >= n || line[i + 1] != '$')) {
                 val end = findClosingDollar(line, i + 1)
                 if (end > i + 1) {
                     val inner = line.substring(i + 1, end)
@@ -1548,7 +1558,7 @@ object MarkdownRenderer {
             if (i + 2 < n && line.startsWith("***", i)) {
                 val end = line.indexOf("***", i + 3)
                 if (end > i + 3) {
-                    val inner = formatInlineSpan(line.substring(i + 3, end), pal)
+                    val inner = formatInlineSpan(line.substring(i + 3, end), pal, depth + 1)
                     val s = ssb.length
                     ssb.append(inner)
                     ssb.setSpan(StyleSpan(Typeface.BOLD_ITALIC), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1561,7 +1571,7 @@ object MarkdownRenderer {
             if (i + 1 < n && line.startsWith("**", i)) {
                 val end = line.indexOf("**", i + 2)
                 if (end > i + 2) {
-                    val inner = formatInlineSpan(line.substring(i + 2, end), pal)
+                    val inner = formatInlineSpan(line.substring(i + 2, end), pal, depth + 1)
                     val s = ssb.length
                     ssb.append(inner)
                     ssb.setSpan(StyleSpan(Typeface.BOLD), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1574,7 +1584,7 @@ object MarkdownRenderer {
             if (i + 1 < n && line.startsWith("~~", i)) {
                 val end = line.indexOf("~~", i + 2)
                 if (end > i + 2) {
-                    val inner = formatInlineSpan(line.substring(i + 2, end), pal)
+                    val inner = formatInlineSpan(line.substring(i + 2, end), pal, depth + 1)
                     val s = ssb.length
                     ssb.append(inner)
                     ssb.setSpan(StrikethroughSpan(), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1585,7 +1595,7 @@ object MarkdownRenderer {
             if (i + 4 < n && (i == 0 || line[i - 1].isWhitespace() || line[i - 1] in "([«\"'") && line.startsWith("--", i) && !line[i + 2].isWhitespace() && line[i + 2] != '-') {
                 val end = line.indexOf("--", i + 2)
                 if (end > i + 2 && !line[end - 1].isWhitespace() && (end + 2 >= n || line[end + 2].isWhitespace() || line[end + 2] in ".,;:!?)]»\"'")) {
-                    val inner = formatInlineSpan(line.substring(i + 2, end), pal)
+                    val inner = formatInlineSpan(line.substring(i + 2, end), pal, depth + 1)
                     val s = ssb.length
                     ssb.append(inner)
                     ssb.setSpan(StrikethroughSpan(), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1598,7 +1608,7 @@ object MarkdownRenderer {
             if (line[i] == '*' && i + 1 < n && !line[i + 1].isWhitespace()) {
                 val end = line.indexOf('*', i + 1)
                 if (end > i + 1 && !line[end - 1].isWhitespace()) {
-                    val inner = formatInlineSpan(line.substring(i + 1, end), pal)
+                    val inner = formatInlineSpan(line.substring(i + 1, end), pal, depth + 1)
                     val s = ssb.length
                     ssb.append(inner)
                     ssb.setSpan(StyleSpan(Typeface.ITALIC), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1611,7 +1621,7 @@ object MarkdownRenderer {
             if (line[i] == '_' && (i == 0 || !line[i - 1].isLetterOrDigit()) && i + 1 < n && !line[i + 1].isWhitespace()) {
                 val end = line.indexOf('_', i + 1)
                 if (end > i + 1 && !line[end - 1].isWhitespace() && (end + 1 >= n || !line[end + 1].isLetterOrDigit())) {
-                    val inner = formatInlineSpan(line.substring(i + 1, end), pal)
+                    val inner = formatInlineSpan(line.substring(i + 1, end), pal, depth + 1)
                     val s = ssb.length
                     ssb.append(inner)
                     ssb.setSpan(StyleSpan(Typeface.ITALIC), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)

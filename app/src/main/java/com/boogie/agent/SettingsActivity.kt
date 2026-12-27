@@ -960,17 +960,17 @@ class SettingsActivity : AppCompatActivity() {
             }
             applySpringTouch(this)
             setOnClickListener {
+                flushPendingTextInputs?.invoke()
                 val curProv = prefs.activeProvider
-                val chosenModel = modelInput.text.toString().trim().ifEmpty { prefs.getProviderModel(curProv) }
                 pendingExportParams = ExportParams(
-                    modelName = chosenModel,
-                    windowModeId = selectedWinMode.id,
-                    autoSendMessages = autoSendSwitch.isChecked,
-                    hideWaitsInReport = hideWaitsSwitch.isChecked,
-                    thinkingMode = selectedThinkingMode,
-                    userMemory = memInput.text.toString(),
+                    modelName = prefs.getProviderModel(curProv),
+                    windowModeId = prefs.windowModeId,
+                    autoSendMessages = prefs.autoSendMessages,
+                    hideWaitsInReport = prefs.hideWaitsInReport,
+                    thinkingMode = prefs.thinkingMode,
+                    userMemory = prefs.userMemory,
                     apiKeysRaw = prefs.apiKeysRaw,
-                    includeApiKeys = includeKeysSwitch.isChecked
+                    includeApiKeys = prefs.backupIncludeApiKeys
                 )
                 val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
                 exportLauncher.launch("niobi_backup_$ts.zip")

@@ -451,9 +451,14 @@ object UpdateChecker {
                 val currentCore = currentNorm.substringBefore("-").substringBefore("#")
                 val commitHash = extractCommitHash(currentNorm)
                 val localBuildNum = extractBuildNumber(currentNorm) ?: BuildConfig.VERSION_CODE.takeIf { it > 1 }
-                val combinedRemote = "${info.tag} ${info.title} ${info.apkName} ${info.notes}"
-                val remoteHash = extractCommitHash(combinedRemote)
-                val remoteBuildNum = extractBuildNumber(combinedRemote)
+                val primaryRemote = "${info.apkName} ${info.title} ${info.tag}"
+                val remoteHash = extractCommitHash(info.apkName)
+                    .ifEmpty { extractCommitHash(info.title) }
+                    .ifEmpty { extractCommitHash(info.tag) }
+                    .ifEmpty { extractCommitHash(info.notes) }
+                val remoteBuildNum = extractBuildNumber(info.apkName)
+                    ?: extractBuildNumber(info.title)
+                    ?: extractBuildNumber(info.tag)
                 val isSame = when {
                     localBuildNum != null && remoteBuildNum != null -> when {
                         remoteBuildNum > localBuildNum -> false
@@ -465,9 +470,9 @@ object UpdateChecker {
                     commitHash.isNotEmpty() && remoteHash.isNotEmpty() ->
                         commitHash.equals(remoteHash, ignoreCase = true)
                     commitHash.isNotEmpty() ->
-                        combinedRemote.contains(commitHash, ignoreCase = true)
+                        primaryRemote.contains(commitHash, ignoreCase = true)
                     else ->
-                        (currentCore.isNotEmpty() && combinedRemote.contains(currentCore, ignoreCase = true)) ||
+                        (currentCore.isNotEmpty() && primaryRemote.contains(currentCore, ignoreCase = true)) ||
                             (info.tag.isNotEmpty() && !info.tag.equals("latest", ignoreCase = true) && !info.tag.equals("dev", ignoreCase = true) && currentVer.contains(info.tag.removePrefix("v"), ignoreCase = true))
                 }
 
@@ -674,25 +679,29 @@ object UpdateChecker {
             }
         }
 
+        val safeApkName = apkFileName
+            .removeSuffix(".enc")
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .ifBlank { "Niobi_update.apk" }
+            .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
+        val updateDir = updatesDir(activity)
+        val finalApkFile = File(updateDir, safeApkName)
+        val tempApkFile = File(updateDir, "$safeApkName.part")
+        val tempDecApkFile = File(updateDir, "$safeApkName.dec.part")
+        val cachedEncApkFile = File(updateDir, "$safeApkName.enc")
+
         fun startInAppDownload() {
             if (isDownloading) return
             val decryptKey = if (isEncrypted) prefs.devApkSecretKey.trim() else ""
-            val cleanBase = apkFileName
-                .removeSuffix(".enc")
-                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                .ifBlank { "Niobi_update.apk" }
-            val safeName = if (cleanBase.endsWith(".apk", ignoreCase = true)) cleanBase else "$cleanBase.apk"
-            val dir = updatesDir(activity).apply { mkdirs() }
-            val finalFile = File(dir, safeName)
-            val tempFile = File(dir, "$safeName.part")
-            val tempDecFile = File(dir, "$safeName.dec.part")
+            updateDir.mkdirs()
+            val reuseCachedEnc = isEncrypted && cachedEncApkFile.isFile && cachedEncApkFile.length() > 0L
 
             isDownloading = true
             needKeyPrompt = false
             progressBox.visibility = View.VISIBLE
             progressBar.isIndeterminate = true
-            progressTv.text = "Подключение к GitHub..."
-            primaryBtn.text = "Загрузка..."
+            progressTv.text = if (reuseCachedEnc) "Расшифровка скачанного dev APK..." else "Подключение к GitHub..."
+            primaryBtn.text = if (reuseCachedEnc) "Расшифровка..." else "Загрузка..."
             primaryBtn.isEnabled = false
             primaryBtn.alpha = 0.55f
             cancelBtn.text = "Отмена"
@@ -700,109 +709,128 @@ object UpdateChecker {
 
             Thread {
                 try {
-                    val req = Request.Builder()
-                        .url(apkUrl)
-                        .header("User-Agent", "Niobi-Android/${BuildConfig.VERSION_NAME}")
-                        .get()
-                        .build()
-                    val call = downloadClient.newCall(req)
-                    activeCall.set(call)
+                    if (!reuseCachedEnc) {
+                        val req = Request.Builder()
+                            .url(apkUrl)
+                            .header("User-Agent", "Niobi-Android/${BuildConfig.VERSION_NAME}")
+                            .get()
+                            .build()
+                        val call = downloadClient.newCall(req)
+                        activeCall.set(call)
 
-                    call.execute().use { resp ->
-                        val body = resp.body
-                        if (!resp.isSuccessful || body == null) {
-                            throw Exception("HTTP ${resp.code}")
-                        }
-                        val totalBytes = body.contentLength()
-                        var downloaded = 0L
-                        var lastUiMs = 0L
+                        call.execute().use { resp ->
+                            val body = resp.body
+                            if (!resp.isSuccessful || body == null) {
+                                throw Exception("HTTP ${resp.code}")
+                            }
+                            val totalBytes = body.contentLength()
+                            var downloaded = 0L
+                            var lastUiMs = 0L
 
-                        if (tempFile.exists()) tempFile.delete()
-                        if (tempDecFile.exists()) tempDecFile.delete()
-                        body.byteStream().use { inp ->
-                            FileOutputStream(tempFile).use { out ->
-                                val buf = ByteArray(16 * 1024)
-                                while (true) {
-                                    val read = inp.read(buf)
-                                    if (read == -1) break
-                                    out.write(buf, 0, read)
-                                    downloaded += read
+                            if (tempApkFile.exists()) tempApkFile.delete()
+                            if (tempDecApkFile.exists()) tempDecApkFile.delete()
+                            body.byteStream().use { inp ->
+                                FileOutputStream(tempApkFile).use { out ->
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val read = inp.read(buf)
+                                        if (read == -1) break
+                                        out.write(buf, 0, read)
+                                        downloaded += read
 
-                                    val now = android.os.SystemClock.uptimeMillis()
-                                    if (now - lastUiMs >= 120L) {
-                                        lastUiMs = now
-                                        val dlMb = String.format(Locale.US, "%.1f", downloaded / (1024.0 * 1024.0))
-                                        activity.runOnUiThread {
-                                            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                                            if (totalBytes > 0L) {
-                                                val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                                val totMb = String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0))
-                                                progressBar.isIndeterminate = false
-                                                progressBar.progress = pct
-                                                progressTv.text = "Скачивание: $pct% ($dlMb / $totMb МБ)"
-                                            } else {
-                                                progressBar.isIndeterminate = true
-                                                progressTv.text = "Скачано: $dlMb МБ"
+                                        val now = android.os.SystemClock.uptimeMillis()
+                                        if (now - lastUiMs >= 120L) {
+                                            lastUiMs = now
+                                            val dlMb = String.format(Locale.US, "%.1f", downloaded / (1024.0 * 1024.0))
+                                            activity.runOnUiThread {
+                                                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                                                if (totalBytes > 0L) {
+                                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                                    val totMb = String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0))
+                                                    progressBar.isIndeterminate = false
+                                                    progressBar.progress = pct
+                                                    progressTv.text = "Скачивание: $pct% ($dlMb / $totMb МБ)"
+                                                } else {
+                                                    progressBar.isIndeterminate = true
+                                                    progressTv.text = "Скачано: $dlMb МБ"
+                                                }
                                             }
                                         }
                                     }
+                                    out.flush()
                                 }
-                                out.flush()
+                            }
+
+                            if (downloaded <= 0L || (totalBytes > 0L && downloaded < totalBytes)) {
+                                throw java.io.IOException("Неполная загрузка APK ($downloaded / $totalBytes Б)")
                             }
                         }
+                    }
 
-                        if (downloaded <= 0L || (totalBytes > 0L && downloaded < totalBytes)) {
-                            throw java.io.IOException("Неполная загрузка APK ($downloaded / $totalBytes Б)")
-                        }
-
-                        val readySource = if (isEncrypted) {
-                            activity.runOnUiThread {
-                                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                                progressBar.isIndeterminate = true
-                                progressTv.text = "Расшифровка dev APK..."
-                            }
-                            DevApkCrypto.decryptFile(tempFile, tempDecFile, decryptKey)
-                            tempFile.delete()
-                            tempDecFile
-                        } else {
-                            tempFile
-                        }
-
-                        if (finalFile.exists()) finalFile.delete()
-                        if (!readySource.renameTo(finalFile)) {
-                            readySource.copyTo(finalFile, overwrite = true)
-                            readySource.delete()
-                        }
-
-                        isDownloading = false
-                        activeCall.set(null)
-                        readyApkFile = finalFile
-
+                    val encSource = if (reuseCachedEnc) cachedEncApkFile else tempApkFile
+                    val readySource = if (isEncrypted) {
+                        if (tempDecApkFile.exists()) tempDecApkFile.delete()
                         activity.runOnUiThread {
                             if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                            dlg?.setCancelable(true)
-                            progressBar.isIndeterminate = false
-                            progressBar.progress = 100
-                            val totMb = String.format(Locale.US, "%.1f", finalFile.length() / (1024.0 * 1024.0))
-                            progressTv.text = if (isEncrypted) {
-                                "Расшифровано ($totMb МБ) — запуск установки..."
-                            } else {
-                                "Загружено ($totMb МБ) — запуск установки..."
-                            }
-                            cancelBtn.text = "Закрыть"
-                            primaryBtn.text = "Установить APK"
-                            primaryBtn.isEnabled = true
-                            primaryBtn.alpha = 1f
-                            launchInstaller(finalFile)
+                            progressBar.isIndeterminate = true
+                            progressTv.text = "Расшифровка dev APK..."
                         }
+                        DevApkCrypto.decryptFile(encSource, tempDecApkFile, decryptKey)
+                        tempDecApkFile
+                    } else {
+                        tempApkFile
+                    }
+
+                    if (finalApkFile.exists()) finalApkFile.delete()
+                    if (!readySource.renameTo(finalApkFile)) {
+                        readySource.copyTo(finalApkFile, overwrite = true)
+                        readySource.delete()
+                    }
+                    if (isEncrypted) {
+                        tempApkFile.delete()
+                        cachedEncApkFile.delete()
+                    }
+
+                    isDownloading = false
+                    activeCall.set(null)
+                    readyApkFile = finalApkFile
+
+                    activity.runOnUiThread {
+                        if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                        dlg?.setCancelable(true)
+                        progressBar.isIndeterminate = false
+                        progressBar.progress = 100
+                        val totMb = String.format(Locale.US, "%.1f", finalApkFile.length() / (1024.0 * 1024.0))
+                        progressTv.text = if (isEncrypted) {
+                            "Расшифровано ($totMb МБ) — запуск установки..."
+                        } else {
+                            "Загружено ($totMb МБ) — запуск установки..."
+                        }
+                        cancelBtn.text = "Закрыть"
+                        primaryBtn.text = "Установить APK"
+                        primaryBtn.isEnabled = true
+                        primaryBtn.alpha = 1f
+                        launchInstaller(finalApkFile)
                     }
                 } catch (e: Exception) {
                     val canceled = activeCall.get()?.isCanceled() == true
                     val badKey = e is DevApkCrypto.InvalidKeyException
                     isDownloading = false
                     activeCall.set(null)
-                    tempFile.delete()
-                    tempDecFile.delete()
+                    tempDecApkFile.delete()
+                    if (isEncrypted && badKey) {
+                        if (!reuseCachedEnc && tempApkFile.isFile && tempApkFile.length() > 0L) {
+                            if (cachedEncApkFile.exists()) cachedEncApkFile.delete()
+                            if (!tempApkFile.renameTo(cachedEncApkFile)) {
+                                try { tempApkFile.copyTo(cachedEncApkFile, overwrite = true) } catch (_: Exception) {}
+                                tempApkFile.delete()
+                            }
+                        }
+                    } else {
+                        tempApkFile.delete()
+                        if (reuseCachedEnc) cachedEncApkFile.delete()
+                    }
+                    val savedForRetry = isEncrypted && badKey && cachedEncApkFile.isFile && cachedEncApkFile.length() > 0L
                     activity.runOnUiThread {
                         if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                         dlg?.setCancelable(true)
@@ -816,7 +844,11 @@ object UpdateChecker {
                             progressBar.isIndeterminate = false
                             progressBar.progress = 0
                         } else if (badKey) {
-                            progressTv.text = "Неверный ключ расшифровки — проверь NIOBI_DEV_APK_KEY"
+                            progressTv.text = if (savedForRetry) {
+                                "Неверный ключ — файл сохранён, введи другой ключ без перекачивания"
+                            } else {
+                                "Неверный ключ расшифровки — проверь NIOBI_DEV_APK_KEY"
+                            }
                             progressBar.isIndeterminate = false
                             progressBar.progress = 0
                         } else {
@@ -876,7 +908,8 @@ object UpdateChecker {
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
                 setOnClickListener { kDlg?.dismiss() }
             })
-            kRow.addView(pill("Сохранить и скачать", pal.primary, pal.onPrimary).apply {
+            val hasCachedEncNow = isEncrypted && cachedEncApkFile.isFile && cachedEncApkFile.length() > 0L
+            kRow.addView(pill(if (hasCachedEncNow) "Расшифровать" else "Сохранить и скачать", pal.primary, pal.onPrimary).apply {
                 setOnClickListener {
                     val entered = keyEt.text?.toString().orEmpty().trim()
                     if (entered.isEmpty()) {

@@ -11,6 +11,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class UiDiffWatcher(
@@ -22,7 +23,7 @@ class UiDiffWatcher(
 
     @Volatile var isActive: Boolean = false
         private set
-    @Volatile private var diffSampleQueued: Boolean = false
+    private val diffSampleQueued = AtomicBoolean(false)
     private var diffWatchStartMs: Long = 0L
     @Volatile private var lastDiffSampleMs: Long = 0L
     private var lastObservedTexts: List<Pair<String, Int>> = emptyList()
@@ -182,7 +183,7 @@ class UiDiffWatcher(
             loggedPkg = lastDiffPkg
         }
         lastDiffSampleMs = 0L
-        diffSampleQueued = false
+        diffSampleQueued.set(false)
         isActive = true
         diffWatchJob?.cancel()
         diffWatchJob = scope.launch {
@@ -196,11 +197,12 @@ class UiDiffWatcher(
 
     fun stop(clearLog: Boolean = false) {
         isActive = false
-        diffSampleQueued = false
+        diffSampleQueued.set(false)
         diffWatchJob?.cancel()
         diffWatchJob = null
-        incomingMessageSignal?.complete(Unit)
+        val sig = incomingMessageSignal
         incomingMessageSignal = null
+        sig?.complete(Unit)
         if (clearLog) {
             synchronized(diffLock) {
                 uiDiffTimeline.clear()
@@ -214,13 +216,13 @@ class UiDiffWatcher(
     }
 
     fun onWindowContentChanged(scope: CoroutineScope, nowElapsedMs: Long) {
-        if (!isActive || (nowElapsedMs - lastDiffSampleMs) < 180L || diffSampleQueued) return
-        diffSampleQueued = true
+        if (!isActive || (nowElapsedMs - lastDiffSampleMs) < 180L) return
+        if (!diffSampleQueued.compareAndSet(false, true)) return
         scope.launch {
             try {
                 sampleIfNeeded()
             } finally {
-                diffSampleQueued = false
+                diffSampleQueued.set(false)
             }
         }
     }

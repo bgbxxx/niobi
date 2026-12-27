@@ -82,7 +82,7 @@ class PrefsManager(context: Context) {
         get() = prefs.getString("excluded_auto_providers", "") ?: ""
         set(value) = prefs.edit().putString("excluded_auto_providers", value).apply()
 
-    fun getCustomEndpoints(): List<CustomEndpoint> {
+    fun getCustomEndpoints(): List<CustomEndpoint> = synchronized(customEpLock) {
         val raw = prefs.getString(KEY_CUSTOM_ENDPOINTS_JSON, "") ?: ""
         if (raw.isNotBlank()) {
             if (raw == cachedCustomRaw) return cachedCustomList
@@ -163,7 +163,7 @@ class PrefsManager(context: Context) {
         return list.firstOrNull { it.id == id } ?: list.first()
     }
 
-    fun setActiveCustomEndpoint(id: String) {
+    fun setActiveCustomEndpoint(id: String) = synchronized(customEpLock) {
         val list = getCustomEndpoints()
         val target = list.firstOrNull { it.id == id } ?: return
         activeCustomEndpointId = target.id
