@@ -50,8 +50,29 @@ object GeminiChatClient {
     private const val MODEL_429_COOLDOWN_MS = 300_000L
 
     private val searchDisabledUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val search429Streaks = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val noThinkingChatModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private const val SEARCH_COOLDOWN_MS = 1_800_000L
+    private const val SEARCH_COOLDOWN_MAX_MS = 21_600_000L
+    private const val CASCADE_READ_TIMEOUT_MS = 14_000L
+    private const val MAX_GEMINI_503_BEFORE_PROVIDER_SWITCH = 3
+    private const val GEMINI_503_TIME_BUDGET_MS = 45_000L
+
+    private fun computeEscalatedSearchCooldownMs(bucket: String): Long {
+        val streak = search429Streaks.merge(bucket, 1) { old, inc -> (old + inc).coerceAtMost(4) } ?: 1
+        val mult = when (streak) {
+            1 -> 1L
+            2 -> 2L
+            3 -> 4L
+            else -> 12L
+        }
+        return (SEARCH_COOLDOWN_MS * mult).coerceAtMost(SEARCH_COOLDOWN_MAX_MS)
+    }
+
+    private fun formatCooldownDuration(ms: Long): String {
+        val mins = (ms / 60_000L).coerceAtLeast(1L)
+        return if (mins >= 60L) "${mins / 60L} ч" else "$mins мин"
+    }
     private const val MODEL_TRANSPORT_COOLDOWN_MS = 60_000L
     private const val HTTP1_FALLBACK_COOLDOWN_MS = 600_000L
     @Volatile private var forceHttp1UntilMs: Long = 0L
@@ -153,6 +174,19 @@ object GeminiChatClient {
         }
     }
 
+    private fun resolveChatClientForAttempt(timeoutMul: Float, consecutive503: Int): OkHttpClient {
+        val base = resolveChatClient(timeoutMul)
+        if (consecutive503 <= 0) return base
+        val maxCascadeReadMs = (CASCADE_READ_TIMEOUT_MS * timeoutMul).toLong().coerceIn(8_000L, 24_000L)
+        return if (base.readTimeoutMillis > maxCascadeReadMs) {
+            base.newBuilder()
+                .readTimeout(maxCascadeReadMs, TimeUnit.MILLISECONDS)
+                .build()
+        } else {
+            base
+        }
+    }
+
     private fun isTlsOrStreamResetError(e: Throwable): Boolean {
         if (e is javax.net.ssl.SSLException) return true
         val cls = e.javaClass.simpleName
@@ -162,6 +196,28 @@ object GeminiChatClient {
             msg.contains("BAD_DECRYPT", ignoreCase = true) ||
             msg.contains("BAD_RECORD_MAC", ignoreCase = true) ||
             msg.contains("unexpected end of stream", ignoreCase = true)
+    }
+
+    private val GEMINI_MAJOR_REGEX = Regex("""gemini-(\d+)""", RegexOption.IGNORE_CASE)
+
+    private data class ModelBucket(
+        val major: String,
+        val isLite: Boolean,
+        val isPreview: Boolean,
+        val isAlias: Boolean
+    ) {
+        val tierKey: String get() = "${if (isLite) "L" else "S"}_${if (isPreview) "P" else "G"}_${if (isAlias) "A" else "F"}"
+    }
+
+    private fun classifyModelBucket(model: String): ModelBucket {
+        val low = model.lowercase(Locale.ROOT)
+        val major = GEMINI_MAJOR_REGEX.find(low)?.groupValues?.getOrNull(1).orEmpty()
+        return ModelBucket(
+            major = major,
+            isLite = low.contains("lite"),
+            isPreview = low.contains("preview") || low.contains("exp"),
+            isAlias = low.endsWith("-latest")
+        )
     }
 
     private fun isDeprecatedAiStudioFallback(model: String, primaryModel: String, allVertexKeys: Boolean): Boolean {
@@ -177,7 +233,9 @@ object GeminiChatClient {
 
     fun clearTransportAndSearchCooldowns() {
         searchDisabledUntilMs.clear()
+        search429Streaks.clear()
         forceHttp1UntilMs = 0L
+        FastChatRouter.clearLocalCooldowns()
         try {
             client.connectionPool.evictAll()
         } catch (_: Exception) {}
@@ -419,7 +477,7 @@ object GeminiChatClient {
         // Проактивный поиск в 1 проход для внешних провайдеров И для Gemini, когда google_search на кулдауне
         val geminiSearchCooling = primaryProv == AiProvider.GEMINI && isGeminiGoogleSearchCoolingDown(prefs)
         val shouldProactiveSearch = (primaryProv != AiProvider.GEMINI || geminiSearchCooling) &&
-            attachments.isEmpty() &&
+            (attachments.isEmpty() || routePlan.needSearch) &&
             !SELF_TOPIC_REGEX.containsMatchIn(cleanUserQuestion) &&
             (routePlan.needSearch || (cleanUserQuestion.length in 5..220 && PROACTIVE_WEB_REGEX.containsMatchIn(cleanUserQuestion)))
 
@@ -1072,6 +1130,10 @@ object GeminiChatClient {
             var geminiTransportFailed = false
             var consecutiveEmptyModels = 0
             var consecutiveTransportFailModels = 0
+            var consecutive503Models = 0
+            var totalGeminiOverloadMs = 0L
+            val failed503Buckets = HashSet<ModelBucket>()
+            val failed503TierKeys = HashSet<String>()
             var searchFailedThisRequest = false
             fun extractSafetyBlockReason(dataStr: String): String {
                 return try {
@@ -1159,10 +1221,43 @@ object GeminiChatClient {
                 }
             }
 
-            for ((modelIdx, model) in effModelsToTry.withIndex()) {
+            val remainingModels = effModelsToTry.toMutableList()
+            val preferNonLite = hasAnyChatImages || routePlan.tier == ChatTier.SMART
+
+            fun pickNextGeminiModel(): String {
+                if (remainingModels.isEmpty()) return ""
+                if (strictMode || consecutive503Models < 2 || remainingModels.size == 1) {
+                    return remainingModels.removeAt(0)
+                }
+                val nowPick = System.currentTimeMillis()
+                var bestIdx = 0
+                var bestScore = Int.MAX_VALUE
+                for (i in remainingModels.indices) {
+                    val cand = remainingModels[i]
+                    val bucket = classifyModelBucket(cand)
+                    var score = 0
+                    if (bucket in failed503Buckets) score += 45
+                    if (bucket.tierKey in failed503TierKeys) score += 20
+                    if (bucket.isAlias) score += 15
+                    if (preferNonLite && bucket.isLite) score += 10
+                    if (ModelAvailabilityTester.isFreshlyOk("gemini", cand, nowPick)) score -= 8
+                    if (score < bestScore) {
+                        bestScore = score
+                        bestIdx = i
+                    }
+                }
+                return remainingModels.removeAt(bestIdx)
+            }
+
+            while (remainingModels.isNotEmpty()) {
+            val model = pickNextGeminiModel()
+            if (model.isEmpty()) break
+            val modelLoopStartMs = System.currentTimeMillis()
             var rateLimitErrors = 0
             var search429Errors = 0
             var overloadErrors = 0
+            var had503ThisModel = false
+            var modelOverloadMs = 0L
             var transportErrors = 0
             var notFoundErrors = 0
             var modelNotFound = false
@@ -1215,12 +1310,12 @@ object GeminiChatClient {
                         .post(reqBodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
 
-                    val call = resolveChatClient(timeoutMul).newCall(req)
+                    val call = resolveChatClientForAttempt(timeoutMul, consecutive503Models).newCall(req)
                     val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                         if (cause != null) call.cancel()
                     }
+                    val startMs = System.currentTimeMillis()
                     try {
-                        val startMs = System.currentTimeMillis()
                         call.execute().use { resp ->
                             val code = resp.code
                             val body = resp.body
@@ -1297,19 +1392,25 @@ object GeminiChatClient {
                                         )
                                         search429Errors++
                                         if (search429Errors >= 2 || keys.size <= 1) {
+                                            val globalCdMs = computeEscalatedSearchCooldownMs(globalSearchBucket)
+                                            val cdLabel = formatCooldownDuration(globalCdMs)
                                             searchFailedThisRequest = true
+                                            searchDisabledUntilMs[searchKeyBucket] = maxOf(
+                                                searchDisabledUntilMs[searchKeyBucket] ?: 0L,
+                                                now429 + globalCdMs
+                                            )
                                             searchDisabledUntilMs[searchBucket] = maxOf(
                                                 searchDisabledUntilMs[searchBucket] ?: 0L,
-                                                now429 + SEARCH_COOLDOWN_MS
+                                                now429 + globalCdMs
                                             )
                                             searchDisabledUntilMs[globalSearchBucket] = maxOf(
                                                 searchDisabledUntilMs[globalSearchBucket] ?: 0L,
-                                                now429 + SEARCH_COOLDOWN_MS
+                                                now429 + globalCdMs
                                             )
                                             attemptSearch = false
                                             if (canFastHandOffToWebSearch) {
                                                 val directQ = chooseSafeSearchQuery(routePlan.searchQuery, pTrim)
-                                                log("[CHAT-SEARCH] $effModel вернула 2x HTTP 429 с google_search — отключаю поиск Google на 30 мин и сразу перехожу на внешний веб-поиск")
+                                                log("[CHAT-SEARCH] $effModel вернула 2x HTTP 429 с google_search — отключаю поиск Google на $cdLabel и сразу перехожу на внешний веб-поиск")
                                                 retryWithoutSearch = false
                                                 gotReply = DirectChatResult(
                                                     reply = "[[WEB_SEARCH: $directQ]]",
@@ -1319,7 +1420,7 @@ object GeminiChatClient {
                                                     modelUsed = effModel
                                                 )
                                             } else {
-                                                log("[CHAT-SEARCH] $effModel вернула 2x HTTP 429 с google_search — отключаю поиск Google на 30 мин, повторяю без поиска")
+                                                log("[CHAT-SEARCH] $effModel вернула 2x HTTP 429 с google_search — отключаю поиск Google на $cdLabel, повторяю без поиска")
                                                 retryWithoutSearch = true
                                             }
                                         } else {
@@ -1348,6 +1449,8 @@ object GeminiChatClient {
                                     }
                                     503, 500 -> {
                                         overloadErrors++
+                                        had503ThisModel = true
+                                        modelOverloadMs += (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                                         shouldDelay = true
                                     }
                                     404 -> {
@@ -1752,12 +1855,16 @@ object GeminiChatClient {
                                 withContext(Dispatchers.Main) { onDelta(snapFinal) }
                             }
 
+                            if (attemptSearch && (searchQueries.isNotEmpty() || searchSources.isNotEmpty())) {
+                                search429Streaks.remove(globalSearchBucket)
+                                search429Streaks.remove(searchBucket)
+                            }
                             val contUnresolved = (streamBroken || (contFailed && (
                                 initialStreamBroken ||
                                     lastFinishReason.equals("MAX_TOKENS", ignoreCase = true) ||
                                     lastFinishReason.equals("LENGTH", ignoreCase = true)
                                 )))
-                            val canRetryWholeReply = !strictMode && (modelIdx < effModelsToTry.lastIndex || hasOtherProviders)
+                            val canRetryWholeReply = !strictMode && (remainingModels.isNotEmpty() || hasOtherProviders)
 
                             if (verboseHttp) {
                                 val metaDetail = lastVerboseMeta.ifBlank { rawFallback.toString() }.take(1500)
@@ -1771,6 +1878,7 @@ object GeminiChatClient {
                                 GeminiApiClient.clearStickyModel("chat", AiProvider.GEMINI, "", model)
                                 modelOverloadedUntilMs[model] = System.currentTimeMillis() +
                                     if (contSourceModel503) MODEL_503_COOLDOWN_MS else MODEL_TRANSPORT_COOLDOWN_MS
+                                if (contSourceModel503) had503ThisModel = true
                                 overloadErrors++
                                 lastError = "Обрыв ответа ($effModel, ${combinedRaw.length} симв.)"
                                 log("[CHAT-WARN] Ответ $effModel оборвался на ${combinedRaw.length} симв. и дописывание не удалось — перезапрашиваю другую модель")
@@ -1843,6 +1951,7 @@ object GeminiChatClient {
                         } else if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) {
                             lastError = "Превышено время ожидания ответа от $effModel"
                             overloadErrors++
+                            modelOverloadMs += (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                             timedOut = true
                         } else {
                             transportErrors++
@@ -1882,7 +1991,25 @@ object GeminiChatClient {
                 val overloadLimit = 1
                 if (timedOut || overloadErrors >= overloadLimit) {
                     modelOverloadedUntilMs[model] = System.currentTimeMillis() + MODEL_503_COOLDOWN_MS
-                    log("[CHAT-FALLBACK] Переключаю с $model (перегруз/таймаут)")
+                    if (had503ThisModel || timedOut) {
+                        consecutive503Models++
+                        val effOverloadMs = if (modelOverloadMs > 0L) modelOverloadMs else (System.currentTimeMillis() - modelLoopStartMs).coerceAtLeast(0L)
+                        totalGeminiOverloadMs += effOverloadMs
+                        val b = classifyModelBucket(model)
+                        failed503Buckets.add(b)
+                        failed503TierKeys.add(b.tierKey)
+                        val budgetMs = (GEMINI_503_TIME_BUDGET_MS * timeoutMul).toLong()
+                        if (!strictMode && hasOtherProviders &&
+                            (consecutive503Models >= MAX_GEMINI_503_BEFORE_PROVIDER_SWITCH ||
+                                (consecutive503Models >= 2 && totalGeminiOverloadMs >= budgetMs))
+                        ) {
+                            log("[CHAT-PROVIDER] Серия перегрузок Gemini (${consecutive503Models}×, ${totalGeminiOverloadMs / 1000L}с) — переключаюсь на резервный провайдер")
+                            geminiTransportFailed = true
+                        }
+                    }
+                    if (!geminiTransportFailed) {
+                        log("[CHAT-FALLBACK] Переключаю с $model (перегруз/таймаут)")
+                    }
                     break
                 }
                 if (modelNotFound) {

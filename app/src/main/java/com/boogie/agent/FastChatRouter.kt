@@ -43,6 +43,58 @@ object FastChatRouter {
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val routerNoThinkingModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val routerNoMimeModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val routerCooldownUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val routerFailStreaks = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private const val ROUTER_TIMEOUT_BASE_COOLDOWN_MS = 90_000L
+    private const val ROUTER_TIMEOUT_MAX_COOLDOWN_MS = 300_000L
+    private const val ROUTER_BAD_REQ_COOLDOWN_MS = 300_000L
+    private const val ROUTER_SERVER_COOLDOWN_MS = 120_000L
+
+    fun clearLocalCooldowns() {
+        routerCooldownUntilMs.clear()
+        routerFailStreaks.clear()
+        routerNoThinkingModels.clear()
+        routerNoMimeModels.clear()
+    }
+
+    private fun markRouterCooldown(modelSlot: String, baseMs: Long, escalate: Boolean = false) {
+        val until = if (escalate) {
+            val streak = routerFailStreaks.merge(modelSlot, 1) { old, inc -> (old + inc).coerceAtMost(4) } ?: 1
+            val mult = when (streak) {
+                1 -> 1L
+                2 -> 2L
+                else -> 4L
+            }
+            System.currentTimeMillis() + (baseMs * mult).coerceAtMost(ROUTER_TIMEOUT_MAX_COOLDOWN_MS)
+        } else {
+            System.currentTimeMillis() + baseMs
+        }
+        routerCooldownUntilMs[modelSlot] = maxOf(routerCooldownUntilMs[modelSlot] ?: 0L, until)
+    }
+
+    private fun summarizeErrorBody(rawBody: String): String {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return ""
+        val msg = try {
+            val root = JSONObject(trimmed)
+            val err = root.optJSONObject("error")
+            if (err != null) {
+                err.optString("message", "").ifBlank { err.optString("status", "") }
+            } else {
+                root.optString("message", "").ifBlank { root.optString("detail", "") }
+            }
+        } catch (_: Exception) {
+            if (trimmed.startsWith("<")) "HTML" else trimmed
+        }
+        return msg
+            .replace(Regex("""For more information[^.]*\.?""", RegexOption.IGNORE_CASE), "")
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .take(96)
+    }
     private val THINK_BLOCK_REGEX = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
 
     private val routerClient: OkHttpClient = GeminiKeyValidator.sharedHttpClient.newBuilder()
@@ -121,13 +173,15 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
         model: String,
         baseUrl: String,
         keys: List<String>,
-        nowMs: Long
+        nowMs: Long,
+        includeRouterLocalCooldown: Boolean = true
     ): Boolean {
         if (keys.isEmpty()) return true
         val scope = if (provider == AiProvider.GEMINI) "gemini" else MultiProviderAdapter.providerScopeKey(provider, baseUrl)
         val cKey = "$scope|$model"
         if ((GeminiApiClient.modelBlockedUntilMs[cKey] ?: 0L) > nowMs) return true
         if (ModelAvailabilityTester.isFreshlyUnavailable(scope, model, nowMs)) return true
+        if (includeRouterLocalCooldown && (routerCooldownUntilMs[cKey] ?: 0L) > nowMs) return true
         val ovKey = if (provider == AiProvider.GEMINI) model else cKey
         if ((GeminiApiClient.overloadedUntilMs[ovKey] ?: 0L) > nowMs) return true
         if (provider != AiProvider.GEMINI && keys.all { (GeminiApiClient.providerBlockedUntilMs["$scope|$it"] ?: 0L) > nowMs }) {
@@ -150,7 +204,7 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
             val epId = prefs.routerCustomEndpointId.trim()
             val ep = prefs.getCustomEndpoints().firstOrNull { it.id == epId } ?: prefs.getActiveCustomEndpoint() ?: return null
             if (!ep.isReady()) return null
-            if (isModelCoolingOrBlocked(AiProvider.CUSTOM, mModel, ep.normalizedBaseUrl(), listOf(ep.apiKey.trim()), nowMs)) return null
+            if (isModelCoolingOrBlocked(AiProvider.CUSTOM, mModel, ep.normalizedBaseUrl(), listOf(ep.apiKey.trim()), nowMs, includeRouterLocalCooldown = false)) return null
             return RouterCandidate(
                 provider = AiProvider.CUSTOM,
                 model = mModel,
@@ -162,7 +216,7 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
         val keys = prefs.getProviderKeysList(prov)
         if (keys.isEmpty()) return null
         val baseUrl = prov.effectiveBaseUrl(prefs)
-        if (isModelCoolingOrBlocked(prov, mModel, baseUrl, keys, nowMs)) return null
+        if (isModelCoolingOrBlocked(prov, mModel, baseUrl, keys, nowMs, includeRouterLocalCooldown = false)) return null
         return RouterCandidate(
             provider = prov,
             model = mModel,
@@ -548,10 +602,16 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
         val modelSlot = "$provScope|${cand.model}"
 
         var retriedNoThinking = false
-        while (true) {
+        var retriedNoMime = false
+        var attemptCount = 0
+        while (attemptCount < 3) {
+            attemptCount++
+            var shouldRetry = false
             val useGeminiThinkingOff = cand.provider.protocol == ApiProtocol.GEMINI &&
                 !cand.model.contains("2.0", ignoreCase = true) &&
                 cand.model !in routerNoThinkingModels
+            val useGeminiJsonMime = cand.provider.protocol == ApiProtocol.GEMINI &&
+                cand.model !in routerNoMimeModels
 
             val req = when (cand.provider.protocol) {
                 ApiProtocol.GEMINI -> {
@@ -559,7 +619,9 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                     val genCfg = JSONObject().apply {
                         put("temperature", 0.0)
                         put("maxOutputTokens", 96)
-                        put("responseMimeType", "application/json")
+                        if (useGeminiJsonMime) {
+                            put("responseMimeType", "application/json")
+                        }
                         if (useGeminiThinkingOff) {
                             put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                         }
@@ -631,40 +693,67 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                     val code = resp.code
                     val bodyStr = GeminiKeyValidator.readBodyLimited(resp, 64_000)
                     if (!resp.isSuccessful || bodyStr.isBlank()) {
-                        if (code == 400 && useGeminiThinkingOff && !retriedNoThinking && bodyStr.contains("thinking", ignoreCase = true)) {
+                        val low = bodyStr.lowercase(Locale.ROOT)
+                        if (code == 400 && useGeminiThinkingOff && !retriedNoThinking && low.contains("thinking")) {
                             routerNoThinkingModels.add(cand.model)
                             retriedNoThinking = true
+                            shouldRetry = true
                             return@executeCancellable null
                         }
-                        val low = bodyStr.lowercase(Locale.ROOT)
+                        if (code == 400 && useGeminiJsonMime && !retriedNoMime &&
+                            (low.contains("responsemimetype") ||
+                                low.contains("response_mime_type") ||
+                                low.contains("json mode") ||
+                                low.contains("application/json") ||
+                                (low.contains("mime") && low.contains("json")))
+                        ) {
+                            routerNoMimeModels.add(cand.model)
+                            retriedNoMime = true
+                            shouldRetry = true
+                            return@executeCancellable null
+                        }
+                        val errMsg = summarizeErrorBody(bodyStr)
                         if (code == 404 || (code == 429 && low.contains("limit: 0"))) {
                             val blockMs = if (code == 404) GeminiApiClient.NOT_FOUND_COOLDOWN_MS else GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
                             GeminiApiClient.markModelBlocked(modelSlot, blockMs)
                         } else if (code == 503 || code == 500 || code == 502 || code == 504) {
-                            val ovKey = if (cand.provider == AiProvider.GEMINI) cand.model else modelSlot
-                            GeminiApiClient.overloadedUntilMs[ovKey] = System.currentTimeMillis() + 120_000L
+                            markRouterCooldown(modelSlot, ROUTER_SERVER_COOLDOWN_MS, escalate = true)
                         } else if (code == 429) {
                             val ks = if (cand.provider == AiProvider.GEMINI) "${cand.model}|$apiKey" else "$modelSlot|$apiKey"
                             GeminiApiClient.keyRateLimitedUntilMs[ks] = System.currentTimeMillis() + GeminiApiClient.KEY_429_COOLDOWN_MS
+                        } else if (code == 400) {
+                            val isGeo = low.contains("location") || low.contains("country")
+                            markRouterCooldown(modelSlot, if (isGeo) 60_000L else ROUTER_BAD_REQ_COOLDOWN_MS, escalate = false)
                         }
+                        val snippet = if (errMsg.isNotEmpty()) "Router HTTP $code: $errMsg" else "Router HTTP $code"
                         ProviderStatsStore.recordError(
                             providerName = cand.label,
-                            errorSnippet = "Router HTTP $code",
+                            errorSnippet = snippet,
                             model = cand.model,
                             providerId = cand.provider.id,
                             customEndpointId = cand.customEndpoint?.id.orEmpty(),
                             isRouterCall = true
                         )
-                        return@executeCancellable (null to "HTTP_$code")
+                        val reason = if (errMsg.isNotEmpty()) "HTTP_$code($errMsg)" else "HTTP_$code"
+                        return@executeCancellable (null to reason)
                     }
                     val txt = extractPlainText(cand.provider.protocol, bodyStr)
-                    if (txt != null) (txt to "") else (null to "empty_content")
+                    if (txt != null) {
+                        routerFailStreaks.remove(modelSlot)
+                        routerCooldownUntilMs.remove(modelSlot)
+                        (txt to "")
+                    } else {
+                        (null to "empty_content")
+                    }
                 }
                 if (res != null) return res
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 if (!currentCoroutineContext().isActive) throw CancellationException("Router canceled")
+                if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) {
+                    markRouterCooldown(modelSlot, ROUTER_TIMEOUT_BASE_COOLDOWN_MS, escalate = true)
+                }
                 ProviderStatsStore.recordError(
                     providerName = cand.label,
                     errorSnippet = "Router ${e.javaClass.simpleName}",
@@ -675,7 +764,7 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                 )
                 return null to e.javaClass.simpleName
             }
-            if (!retriedNoThinking) break
+            if (!shouldRetry) break
         }
         return null to "retry_abort"
     }
