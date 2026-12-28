@@ -461,7 +461,8 @@ object GeminiChatClient {
                     attachments = attachments,
                     onDelta = onDelta,
                     allowClientWebSearch = false,
-                    routePlan = routePlan.copy(needSearch = false, thinkLevel = routePlan.thinkLevel.coerceAtMost(1))
+                    routePlan = routePlan.copy(needSearch = false, thinkLevel = routePlan.thinkLevel.coerceAtMost(1)),
+                    logPromptOverride = "$cleanUserQuestion [веб-поиск: ${webResp.hits.size} рез.]"
                 )
                 val mergedLogs = buildString {
                     append(preLogs.toString().trimEnd())
@@ -562,7 +563,8 @@ object GeminiChatClient {
             attachments = attachments,
             onDelta = onDelta,
             allowClientWebSearch = false,
-            routePlan = routePlan.copy(needSearch = false, thinkLevel = routePlan.thinkLevel.coerceAtMost(1))
+            routePlan = routePlan.copy(needSearch = false, thinkLevel = routePlan.thinkLevel.coerceAtMost(1)),
+            logPromptOverride = "$cleanUserQuestion [веб-поиск: ${webResp.hits.size} рез.]"
         )
 
         val mergedLogs = buildString {
@@ -598,7 +600,8 @@ object GeminiChatClient {
         attachments: List<ChatAttachment> = emptyList(),
         onDelta: (String) -> Unit,
         allowClientWebSearch: Boolean = true,
-        routePlan: ChatRoutePlan = ChatRoutePlan()
+        routePlan: ChatRoutePlan = ChatRoutePlan(),
+        logPromptOverride: String? = null
     ): DirectChatResult = withContext(Dispatchers.IO) {
         ProviderStatsStore.attachContext(context)
         GeminiApiClient.attachBlockCache(context)
@@ -613,7 +616,8 @@ object GeminiChatClient {
         val attSummary = if (attachments.isNotEmpty()) {
             " | вложения(${attachments.size}): " + attachments.joinToString(", ") { "${it.name} (${AttachmentManager.formatSize(it.sizeBytes)})" }
         } else ""
-        log("[CHAT-REQ] Вы: ${userPrompt.trim()}$attSummary")
+        val reqLogText = (logPromptOverride ?: userPrompt).trim()
+        log("[CHAT-REQ] Вы: $reqLogText$attSummary")
 
         val rawProviders = prefs.getProviderCandidateOrder()
         val strictMode = prefs.isDevStrictModelActive
@@ -1155,7 +1159,7 @@ object GeminiChatClient {
                 }
             }
 
-            for (model in effModelsToTry) {
+            for ((modelIdx, model) in effModelsToTry.withIndex()) {
             var rateLimitErrors = 0
             var search429Errors = 0
             var overloadErrors = 0
@@ -1441,11 +1445,48 @@ object GeminiChatClient {
                                     log("[CHAT-WARN] SSE EOF без finishReason ($effModel, ${acc.length} симв., gotSse=$gotSse)")
                                 }
                             }
+                            val initialStreamBroken = streamBroken
+                            var contFailed = false
+                            var contSourceModel503 = false
+                            var contDnsAbort = false
+                            val contFailedModels = HashSet<String>()
+                            var currentContModel = model
+                            var currentContKey = apiKey
+
+                            fun pickContKey(targetModel: String, excludeKey: String? = null): String? {
+                                val nowK = System.currentTimeMillis()
+                                for (kOff in keys.indices) {
+                                    val idxK = Math.floorMod(keyCursor.getAndIncrement(), keys.size)
+                                    val candK = keys[idxK]
+                                    if (candK == excludeKey) continue
+                                    if ((keyRateLimitedUntilMs["$targetModel|$candK"] ?: 0L) <= nowK) {
+                                        return candK
+                                    }
+                                }
+                                return null
+                            }
+
+                            fun pickNextContFallback(): Pair<String, String>? {
+                                if (strictMode) return null
+                                val nowC = System.currentTimeMillis()
+                                for (cand in effModelsToTry) {
+                                    if (cand == currentContModel || cand in contFailedModels) continue
+                                    if ((GeminiApiClient.modelBlockedUntilMs["gemini|$cand"] ?: 0L) > nowC) continue
+                                    if ((modelOverloadedUntilMs[cand] ?: 0L) > nowC) continue
+                                    if (ModelAvailabilityTester.isFreshlyUnavailable("gemini", cand, nowC)) continue
+                                    val candKey = pickContKey(cand) ?: continue
+                                    return cand to candKey
+                                }
+                                return null
+                            }
+
                             var nextJoinNeedsSpace = acc.isNotEmpty() && acc.last() == ' '
                             var combinedRaw = acc.toString().trim()
                             var contAttempt = 0
                             while (isActive && combinedRaw.isNotEmpty() && contAttempt < 4 && looksTruncatedReply(combinedRaw, lastFinishReason, streamBroken)) {
                                 val wasBroken = streamBroken
+                                val wasHardTruncated = lastFinishReason.equals("MAX_TOKENS", ignoreCase = true) ||
+                                    lastFinishReason.equals("LENGTH", ignoreCase = true)
                                 streamBroken = false
                                 contAttempt++
                                 val reasonTag = lastFinishReason.ifEmpty { if (wasBroken) "SSE_EOF" else "TRUNCATED" }
@@ -1486,105 +1527,275 @@ object GeminiChatClient {
                                     })
                                 }.toString()
 
-                                val contReq = Request.Builder()
-                                    .url(url)
-                                    .post(contPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                                    .build()
-                                val contCall = resolveChatClient(timeoutMul).newCall(contReq)
-                                val contCancel = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                                    if (cause != null) contCall.cancel()
+                                if (currentContModel in contFailedModels) {
+                                    val switched = pickNextContFallback()
+                                    if (switched == null) {
+                                        contFailed = true
+                                        if (wasBroken || wasHardTruncated) streamBroken = true
+                                        log("[CHAT-CONT] Нет доступных резервных моделей для дописывания — останавливаю")
+                                        break
+                                    }
+                                    currentContModel = switched.first
+                                    currentContKey = switched.second
                                 }
+
                                 var nextFinish = ""
                                 var nextBroken = false
-                                val partAcc = StringBuilder()
-                                try {
-                                    contCall.execute().use { cResp ->
-                                        val cBody = cResp.body
-                                        if (cResp.isSuccessful && cBody != null) {
-                                            var cGotSse = false
-                                            val cRawFb = StringBuilder()
-                                            val cReader = BufferedReader(InputStreamReader(cBody.byteStream(), Charsets.UTF_8))
-                                            try {
-                                                while (isActive) {
-                                                    val cLine = cReader.readLine() ?: break
-                                                    if (cLine.startsWith("data:")) {
-                                                        val cData = cLine.removePrefix("data:").trim()
-                                                        if (cData.isEmpty() || cData == "[DONE]") continue
-                                                        cGotSse = true
-                                                        val fr = extractFinishReasonFromChunk(cData)
-                                                        if (fr.isNotEmpty()) nextFinish = fr
-                                                        val cChunk = extractTextFromChunk(cData)
-                                                        if (cChunk.isNotEmpty()) {
-                                                            partAcc.append(cChunk)
-                                                            val mergedLive = mergeContinuationChunk(combinedRaw, partAcc.toString(), nextJoinNeedsSpace)
-                                                            val snap = sanitizeStreamingReply(mergedLive)
-                                                            withContext(Dispatchers.Main) { onDelta(snap) }
+                                var partAcc = StringBuilder()
+                                var chunkSucceeded = false
+                                var lastContErr = ""
+                                var contTries = 0
+                                var keyRetriedOnCurrent = false
+
+                                while (isActive && contTries < 3) {
+                                    contTries++
+                                    val tryModel = currentContModel
+                                    val tryKey = currentContKey
+                                    val cIsVertex = GeminiKeyValidator.isVertexOnlyKey(tryKey)
+                                    val cEffModel = if (cIsVertex) GeminiKeyValidator.mapModelForVertex(tryModel) else tryModel
+                                    val cUrl = GeminiKeyValidator.buildGenerateUrl(tryModel, tryKey, stream = true)
+                                    if (tryModel != model) {
+                                        log("[CHAT-CONT] Пробую дописать через $cEffModel (попытка $contTries/3)...")
+                                    }
+                                    val contReq = Request.Builder()
+                                        .url(cUrl)
+                                        .post(contPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                                        .build()
+                                    val contCall = resolveChatClient(timeoutMul).newCall(contReq)
+                                    val contCancel = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                                        if (cause != null) contCall.cancel()
+                                    }
+                                    partAcc = StringBuilder()
+                                    nextFinish = ""
+                                    nextBroken = false
+                                    var wantKeyRetry = false
+                                    var wantModelFallback = false
+                                    try {
+                                        contCall.execute().use { cResp ->
+                                            val cBody = cResp.body
+                                            if (cResp.isSuccessful && cBody != null) {
+                                                var cGotSse = false
+                                                val cRawFb = StringBuilder()
+                                                val cReader = BufferedReader(InputStreamReader(cBody.byteStream(), Charsets.UTF_8))
+                                                try {
+                                                    while (isActive) {
+                                                        val cLine = cReader.readLine() ?: break
+                                                        if (cLine.startsWith("data:")) {
+                                                            val cData = cLine.removePrefix("data:").trim()
+                                                            if (cData.isEmpty() || cData == "[DONE]") continue
+                                                            cGotSse = true
+                                                            val fr = extractFinishReasonFromChunk(cData)
+                                                            if (fr.isNotEmpty()) nextFinish = fr
+                                                            val cChunk = extractTextFromChunk(cData)
+                                                            if (cChunk.isNotEmpty()) {
+                                                                partAcc.append(cChunk)
+                                                                val mergedLive = mergeContinuationChunk(combinedRaw, partAcc.toString(), nextJoinNeedsSpace)
+                                                                val snap = sanitizeStreamingReply(mergedLive)
+                                                                withContext(Dispatchers.Main) { onDelta(snap) }
+                                                            }
+                                                        } else if (!cGotSse) {
+                                                            cRawFb.append(cLine)
                                                         }
-                                                    } else if (!cGotSse) {
-                                                        cRawFb.append(cLine)
+                                                    }
+                                                } catch (cReadEx: Exception) {
+                                                    if (cReadEx is CancellationException || !isActive) throw CancellationException("Chat canceled")
+                                                    if (isTlsOrStreamResetError(cReadEx)) {
+                                                        try { client.connectionPool.evictAll() } catch (_: Exception) {}
+                                                        forceHttp1UntilMs = System.currentTimeMillis() + HTTP1_FALLBACK_COOLDOWN_MS
+                                                    }
+                                                    if (partAcc.isNotEmpty()) {
+                                                        nextBroken = true
+                                                        log("[CHAT-CONT] Обрыв дописывания (${cReadEx.javaClass.simpleName}) после +${partAcc.length} симв.")
+                                                    } else {
+                                                        throw cReadEx
                                                     }
                                                 }
-                                            } catch (cReadEx: Exception) {
-                                                if (cReadEx is CancellationException || !isActive) throw CancellationException("Chat canceled")
-                                                if (isTlsOrStreamResetError(cReadEx)) {
-                                                    try { client.connectionPool.evictAll() } catch (_: Exception) {}
-                                                    forceHttp1UntilMs = System.currentTimeMillis() + HTTP1_FALLBACK_COOLDOWN_MS
+                                                if (!cGotSse && cRawFb.isNotEmpty()) {
+                                                    val fbStr = cRawFb.toString()
+                                                    val fr = extractFinishReasonFromChunk(fbStr)
+                                                    if (fr.isNotEmpty()) nextFinish = fr
+                                                    partAcc.append(extractTextFromChunk(fbStr))
                                                 }
-                                                if (partAcc.isNotEmpty()) {
+                                                if (cGotSse && partAcc.isNotEmpty() && nextFinish.isEmpty() && !partAcc.toString().trimEnd().endsWith("]]")) {
                                                     nextBroken = true
-                                                    log("[CHAT-CONT] Обрыв дописывания (${cReadEx.javaClass.simpleName}) после +${partAcc.length} симв.")
-                                                } else {
-                                                    throw cReadEx
                                                 }
+                                                if (partAcc.toString().isNotBlank()) {
+                                                    chunkSucceeded = true
+                                                } else {
+                                                    lastContErr = "пустой ответ $cEffModel"
+                                                    contFailedModels.add(tryModel)
+                                                    wantModelFallback = true
+                                                }
+                                            } else {
+                                                val cErrBody = cBody?.string().orEmpty()
+                                                val cCode = cResp.code
+                                                lastContErr = "HTTP $cCode ($cEffModel)"
+                                                val nowErr = System.currentTimeMillis()
+                                                when (cCode) {
+                                                    429 -> {
+                                                        if (cErrBody.contains("limit: 0", ignoreCase = true)) {
+                                                            modelOverloadedUntilMs[tryModel] = nowErr + GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
+                                                            GeminiApiClient.markModelBlocked("gemini|$tryModel", GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS)
+                                                            contFailedModels.add(tryModel)
+                                                            wantModelFallback = true
+                                                        } else {
+                                                            val isDaily = cErrBody.contains("PerDay", ignoreCase = true) ||
+                                                                cErrBody.contains("daily", ignoreCase = true)
+                                                            keyRateLimitedUntilMs["$tryModel|$tryKey"] = nowErr +
+                                                                if (isDaily) KEY_DAILY_429_COOLDOWN_MS else KEY_429_COOLDOWN_MS
+                                                            if (!keyRetriedOnCurrent && keys.size > 1) {
+                                                                wantKeyRetry = true
+                                                            } else {
+                                                                contFailedModels.add(tryModel)
+                                                                wantModelFallback = true
+                                                            }
+                                                        }
+                                                    }
+                                                    503, 500 -> {
+                                                        modelOverloadedUntilMs[tryModel] = nowErr + MODEL_503_COOLDOWN_MS
+                                                        if (tryModel == model) contSourceModel503 = true
+                                                        contFailedModels.add(tryModel)
+                                                        wantModelFallback = true
+                                                    }
+                                                    404 -> {
+                                                        if (!cIsVertex || allVertexKeys) {
+                                                            GeminiApiClient.markModelBlocked("gemini|$tryModel", GeminiApiClient.NOT_FOUND_COOLDOWN_MS)
+                                                        }
+                                                        contFailedModels.add(tryModel)
+                                                        wantModelFallback = true
+                                                    }
+                                                    else -> {
+                                                        contFailedModels.add(tryModel)
+                                                        wantModelFallback = true
+                                                    }
+                                                }
+                                                log("[CHAT-CONT] HTTP $cCode при дописывании $cEffModel")
                                             }
-                                            if (!cGotSse && cRawFb.isNotEmpty()) {
-                                                val fbStr = cRawFb.toString()
-                                                val fr = extractFinishReasonFromChunk(fbStr)
-                                                if (fr.isNotEmpty()) nextFinish = fr
-                                                partAcc.append(extractTextFromChunk(fbStr))
-                                            }
-                                            if (cGotSse && partAcc.isNotEmpty() && nextFinish.isEmpty() && !partAcc.toString().trimEnd().endsWith("]]")) {
-                                                nextBroken = true
-                                            }
-                                        } else {
-                                            log("[CHAT-CONT] HTTP ${cResp.code} при дописывании $effModel — останавливаю дописывание")
+                                        }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (cEx: Exception) {
+                                        if (cEx is java.net.UnknownHostException) {
+                                            lastContErr = "UnknownHostException"
+                                            contDnsAbort = true
+                                            log("[CHAT-CONT] Ошибка DNS при дописывании — останавливаю")
+                                            break
+                                        }
+                                        lastContErr = "${cEx.javaClass.simpleName}: ${cEx.message?.take(80)}"
+                                        if (cEx is java.net.SocketTimeoutException || cEx is java.io.InterruptedIOException) {
+                                            modelOverloadedUntilMs[tryModel] = System.currentTimeMillis() + MODEL_503_COOLDOWN_MS
+                                            if (tryModel == model) contSourceModel503 = true
+                                        }
+                                        contFailedModels.add(tryModel)
+                                        wantModelFallback = true
+                                        log("[CHAT-CONT] Ошибка дописывания ($lastContErr)")
+                                    } finally {
+                                        contCancel?.dispose()
+                                    }
+
+                                    if (chunkSucceeded) break
+                                    if (wantKeyRetry) {
+                                        val altKey = pickContKey(tryModel, excludeKey = tryKey)
+                                        if (altKey != null) {
+                                            keyRetriedOnCurrent = true
+                                            currentContKey = altKey
+                                            log("[CHAT-CONT] Повторяю дописывание $cEffModel на другом ключе...")
+                                            continue
+                                        }
+                                        contFailedModels.add(tryModel)
+                                        wantModelFallback = true
+                                    }
+                                    if (wantModelFallback) {
+                                        val nextFb = pickNextContFallback()
+                                        if (nextFb != null) {
+                                            currentContModel = nextFb.first
+                                            currentContKey = nextFb.second
+                                            keyRetriedOnCurrent = false
+                                            continue
                                         }
                                     }
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (cEx: Exception) {
-                                    log("[CHAT-CONT] Ошибка дописывания (${cEx.javaClass.simpleName}: ${cEx.message?.take(100)})")
                                     break
-                                } finally {
-                                    contCancel?.dispose()
                                 }
+
+                                if (contDnsAbort || !chunkSucceeded) {
+                                    contFailed = true
+                                    if (wasBroken || wasHardTruncated) streamBroken = true
+                                    log("[CHAT-CONT] Дописывание не удалось ($lastContErr) — останавливаю")
+                                    break
+                                }
+
                                 val addedRaw = partAcc.toString().trimEnd()
-                                if (addedRaw.isBlank()) break
+                                if (addedRaw.isBlank()) {
+                                    contFailed = true
+                                    if (wasBroken || wasHardTruncated) streamBroken = true
+                                    break
+                                }
                                 val nextCombined = mergeContinuationChunk(combinedRaw, addedRaw, nextJoinNeedsSpace)
-                                if (nextCombined.length <= combinedRaw.length + 2) break
+                                if (nextCombined.length <= combinedRaw.length + 2) {
+                                    val contFinishedCleanly = nextFinish.equals("STOP", ignoreCase = true) ||
+                                        nextFinish.equals("END_TURN", ignoreCase = true)
+                                    if (!contFinishedCleanly && (wasBroken || wasHardTruncated)) {
+                                        contFailed = true
+                                        streamBroken = true
+                                    }
+                                    break
+                                }
+                                if (currentContModel != model) contFallbackUsed = true
                                 nextJoinNeedsSpace = partAcc.isNotEmpty() && partAcc.last() == ' '
                                 combinedRaw = nextCombined
                                 lastFinishReason = nextFinish
                                 streamBroken = nextBroken
-                                log("[CHAT-CONT] +${addedRaw.trim().length} симв. (всего=${combinedRaw.length}, finish=${nextFinish.ifEmpty { if (nextBroken) "SSE_EOF" else "EMPTY" }})")
+                                val usedTag = if (currentContModel != model) "[$currentContModel] " else ""
+                                log("[CHAT-CONT] $usedTag+${addedRaw.trim().length} симв. (всего=${combinedRaw.length}, finish=${nextFinish.ifEmpty { if (nextBroken) "SSE_EOF" else "EMPTY" }})")
                                 val snapFinal = sanitizeStreamingReply(combinedRaw)
                                 withContext(Dispatchers.Main) { onDelta(snapFinal) }
                             }
+
+                            val contUnresolved = (streamBroken || (contFailed && (
+                                initialStreamBroken ||
+                                    lastFinishReason.equals("MAX_TOKENS", ignoreCase = true) ||
+                                    lastFinishReason.equals("LENGTH", ignoreCase = true)
+                                )))
+                            val canRetryWholeReply = !strictMode && (modelIdx < effModelsToTry.lastIndex || hasOtherProviders)
 
                             if (verboseHttp) {
                                 val metaDetail = lastVerboseMeta.ifBlank { rawFallback.toString() }.take(1500)
                                 NiobiEventBus.emit(
                                     NiobiLogTag.API,
-                                    "[VERBOSE] SSE $effModel len=${combinedRaw.length} finish=${lastFinishReason.ifEmpty { "NONE" }} block=${safetyBlockReason.ifEmpty { "NONE" }}",
+                                    "[VERBOSE] SSE $effModel len=${combinedRaw.length} finish=${lastFinishReason.ifEmpty { "NONE" }} block=${safetyBlockReason.ifEmpty { "NONE" }} broken=$contUnresolved",
                                     metaDetail
                                 )
                             }
+                            if (combinedRaw.isNotEmpty() && contUnresolved && combinedRaw.length < 60 && canRetryWholeReply && !contDnsAbort) {
+                                GeminiApiClient.clearStickyModel("chat", AiProvider.GEMINI, "", model)
+                                modelOverloadedUntilMs[model] = System.currentTimeMillis() +
+                                    if (contSourceModel503) MODEL_503_COOLDOWN_MS else MODEL_TRANSPORT_COOLDOWN_MS
+                                overloadErrors++
+                                lastError = "Обрыв ответа ($effModel, ${combinedRaw.length} симв.)"
+                                log("[CHAT-WARN] Ответ $effModel оборвался на ${combinedRaw.length} симв. и дописывание не удалось — перезапрашиваю другую модель")
+                                withContext(Dispatchers.Main) { onDelta(CloudRevealController.DOTS_MARK_STR) }
+                                return@use
+                            }
+                            if (combinedRaw.isNotEmpty() && contUnresolved) {
+                                val truncNote = "\n\n*(Ответ оборвался — продолжение временно недоступно.)*"
+                                combinedRaw = combinedRaw.trimEnd() + truncNote
+                                withContext(Dispatchers.Main) { onDelta(sanitizeStreamingReply(combinedRaw)) }
+                            }
                             val rawFinal = combinedRaw
                             if (rawFinal.isNotEmpty()) {
-                                modelOverloadedUntilMs.remove(model)
-                                GeminiApiClient.unblockModel("gemini|$model")
-                                GeminiApiClient.recordStickyModel("chat", prefs, AiProvider.GEMINI, "", model, visionCapable = true)
-                                ModelAvailabilityTester.recordPassiveOk("gemini", model, System.currentTimeMillis() - startMs)
+                                val modelWasHealthy = !initialStreamBroken && !contUnresolved && !contSourceModel503
+                                if (modelWasHealthy) {
+                                    modelOverloadedUntilMs.remove(model)
+                                    GeminiApiClient.unblockModel("gemini|$model")
+                                    GeminiApiClient.recordStickyModel("chat", prefs, AiProvider.GEMINI, "", model, visionCapable = true)
+                                    ModelAvailabilityTester.recordPassiveOk("gemini", model, System.currentTimeMillis() - startMs)
+                                } else {
+                                    GeminiApiClient.clearStickyModel("chat", AiProvider.GEMINI, "", model)
+                                    if (contSourceModel503) {
+                                        modelOverloadedUntilMs[model] = System.currentTimeMillis() + MODEL_503_COOLDOWN_MS
+                                    }
+                                    log("[STICKY] Не закрепляю $effModel из-за обрыва стрима/сбоя дописывания")
+                                }
                                 if (model != primaryModel) {
                                     log("[CHAT-FALLBACK] Ответ от $effModel (основная $primaryModel сохранена)")
                                 }
@@ -1595,7 +1806,7 @@ object GeminiChatClient {
                                     startMs = startMs,
                                     searchQueries = searchQueries,
                                     searchSources = searchSources,
-                                    isFallback = provIdx > 0 || (prefs.modelSelectionMode == "manual" && model != primaryModel),
+                                    isFallback = provIdx > 0 || contFallbackUsed || (prefs.modelSelectionMode == "manual" && model != primaryModel),
                                     ttftMs = firstTokenMs
                                 )
                                 return@use
