@@ -2636,13 +2636,21 @@ class MainActivity : AppCompatActivity() {
         focusOverlay.addView(previewHolder)
         focusOverlay.addView(menuCard)
 
+        val focusMaxDimDp = maxOf(item.bubbleView.width, item.bubbleView.height) / resources.displayMetrics.density
+        val focusBigT = ((focusMaxDimDp - 200f) / 360f).coerceIn(0f, 1f)
+        val focusScale = if (focusMaxDimDp > 200f) {
+            (1f + 3.0f / focusMaxDimDp).coerceIn(1.004f, 1.015f)
+        } else {
+            1.015f
+        }
+        val focusOvershoot = 1.2f - focusBigT * 0.72f
         previewHolder.translationY = (origY - targetBubbleY).toFloat()
         previewHolder.animate()
             .translationY(0f)
-            .scaleX(1.015f)
-            .scaleY(1.015f)
+            .scaleX(focusScale)
+            .scaleY(focusScale)
             .setDuration(240L)
-            .setInterpolator(OvershootInterpolator(1.2f))
+            .setInterpolator(OvershootInterpolator(focusOvershoot))
             .start()
 
         menuCard.alpha = 0f
@@ -3785,17 +3793,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun applySpringTouch(view: View) {
         view.setOnTouchListener { v, event ->
-            when (event.action) {
+            val maxDimDp = maxOf(v.width, v.height) / resources.displayMetrics.density
+            val bigT = ((maxDimDp - 160f) / 360f).coerceIn(0f, 1f)
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    val targetScale = if (maxDimDp > 160f) {
+                        (1f - 6.4f / maxDimDp).coerceIn(0.96f, 0.992f)
+                    } else {
+                        0.96f
+                    }
+                    val downDur = 105L + (bigT * 45L).toLong()
                     v.animate().cancel()
-                    v.animate().scaleX(0.96f).scaleY(0.96f)
-                        .setInterpolator(DecelerateInterpolator(1.8f)).setDuration(105).start()
+                    v.animate().scaleX(targetScale).scaleY(targetScale)
+                        .setInterpolator(DecelerateInterpolator(1.8f + bigT * 0.4f))
+                        .setDuration(downDur).start()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val overshoot = 1.35f - bigT * 0.85f
+                    val upDur = 210L + (bigT * 40L).toLong()
                     v.animate().cancel()
                     v.animate().scaleX(1f).scaleY(1f)
-                        .setInterpolator(OvershootInterpolator(1.35f))
-                        .setDuration(210).start()
+                        .setInterpolator(OvershootInterpolator(overshoot))
+                        .setDuration(upDur).start()
                 }
             }
             false

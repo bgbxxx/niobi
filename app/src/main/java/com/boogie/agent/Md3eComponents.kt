@@ -137,17 +137,27 @@ object Md3eStyle {
 
     fun applySpringPress(view: View, scaleDown: Float = 0.97f) {
         view.setOnTouchListener { v, event ->
+            val maxDimDp = maxOf(v.width, v.height) / v.resources.displayMetrics.density
+            val bigT = ((maxDimDp - 200f) / 360f).coerceIn(0f, 1f)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    v.animate().scaleX(scaleDown).scaleY(scaleDown)
-                        .setInterpolator(DecelerateInterpolator(1.8f))
-                        .setDuration(95L)
+                    val effScale = if (maxDimDp > 200f) {
+                        maxOf(scaleDown, (1f - 6.4f / maxDimDp).coerceIn(scaleDown, 0.992f))
+                    } else {
+                        scaleDown
+                    }
+                    val downDur = 95L + (bigT * 45L).toLong()
+                    v.animate().scaleX(effScale).scaleY(effScale)
+                        .setInterpolator(DecelerateInterpolator(1.8f + bigT * 0.4f))
+                        .setDuration(downDur)
                         .start()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val overshoot = 1.45f - bigT * 0.90f
+                    val upDur = 210L + (bigT * 40L).toLong()
                     v.animate().scaleX(1f).scaleY(1f)
-                        .setInterpolator(OvershootInterpolator(1.45f))
-                        .setDuration(210L)
+                        .setInterpolator(OvershootInterpolator(overshoot))
+                        .setDuration(upDur)
                         .start()
                 }
             }

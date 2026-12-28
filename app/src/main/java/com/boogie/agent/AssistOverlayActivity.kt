@@ -165,7 +165,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
         prefs = PrefsManager(this)
         pal = DynamicTheme.getPalette(this)
-        feedMaxHeightPx = (resources.displayMetrics.heightPixels * 0.56f).toInt()
+        feedMaxHeightPx = (resources.displayMetrics.heightPixels * 0.72f).toInt()
         sessionPickerMaxHeightPx = (resources.displayMetrics.heightPixels * 0.22f).toInt().coerceIn(dp(132), dp(215))
 
         window.statusBarColor = Color.TRANSPARENT
@@ -530,7 +530,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     private fun applyFeedMaxHeightForPicker(pickerOccupiedPx: Int, forceRequest: Boolean = false) {
         val screenH = resources.displayMetrics.heightPixels
         val totalAvail = computeAvailableContentHeightPx()
-        val cap = (screenH * 0.60f).toInt()
+        val cap = (screenH * 0.74f).toInt()
         val minFeed = if (currentImeLiftPx > 0) dp(80) else dp(96)
         val next = (totalAvail - pickerOccupiedPx).coerceIn(minFeed, cap)
         if (forceRequest || abs(next - feedMaxHeightPx) >= dp(2)) {
@@ -632,8 +632,8 @@ class AssistOverlayActivity : AppCompatActivity() {
             private val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             }
-            private val fadeTopPx = dpF(38f)
-            private val fadeBotPx = dpF(32f)
+            private val fadeTopPx = dpF(195f)
+            private val fadeBotPx = dpF(36f)
 
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val capped = MeasureSpec.makeMeasureSpec(feedMaxHeightPx.coerceAtLeast(dp(80)), MeasureSpec.AT_MOST)
@@ -649,7 +649,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     return
                 }
                 val maxScroll = (child.height + paddingTop + paddingBottom - height).coerceAtLeast(0)
-                val topFrac = (scrollY / dpF(28f)).coerceIn(0f, 1f)
+                val topFrac = (scrollY / dpF(56f)).coerceIn(0f, 1f)
                 val botFrac = ((maxScroll - scrollY) / dpF(28f)).coerceIn(0f, 1f)
                 if (topFrac <= 0.01f && botFrac <= 0.01f) {
                     super.dispatchDraw(canvas)
@@ -658,14 +658,37 @@ class AssistOverlayActivity : AppCompatActivity() {
                 val sy = scrollY.toFloat()
                 val layer = canvas.saveLayer(0f, sy, w, sy + h, null)
                 super.dispatchDraw(canvas)
-                val p1 = (fadeTopPx / h).coerceIn(0.01f, 0.45f)
-                val p2 = ((h - fadeBotPx) / h).coerceIn(0.55f, 0.99f)
-                val cTop = Color.argb(((1f - topFrac) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+                val effTopFade = fadeTopPx.coerceAtMost(h * 0.48f)
+                val effBotFade = fadeBotPx.coerceAtMost(h * 0.14f)
+                val p1 = (effTopFade / h).coerceIn(0.04f, 0.48f)
+                val p2 = ((h - effBotFade) / h).coerceIn(0.84f, 0.99f)
+                fun topAlphaColor(t: Float): Int {
+                    // Плавная S-кривая (smoothstep), чтобы верхняя граница растворялась без ступеньки
+                    val eased = t * t * (3f - 2f * t)
+                    val a = ((1f - topFrac) + topFrac * eased).coerceIn(0f, 1f)
+                    return Color.argb((a * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+                }
                 val cBot = Color.argb(((1f - botFrac) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 fadePaint.shader = LinearGradient(
                     0f, sy, 0f, sy + h,
-                    intArrayOf(cTop, Color.WHITE, Color.WHITE, cBot),
-                    floatArrayOf(0f, p1, p2, 1f),
+                    intArrayOf(
+                        topAlphaColor(0f),
+                        topAlphaColor(0.25f),
+                        topAlphaColor(0.55f),
+                        topAlphaColor(0.82f),
+                        Color.WHITE,
+                        Color.WHITE,
+                        cBot
+                    ),
+                    floatArrayOf(
+                        0f,
+                        p1 * 0.28f,
+                        p1 * 0.56f,
+                        p1 * 0.82f,
+                        p1,
+                        p2,
+                        1f
+                    ),
                     Shader.TileMode.CLAMP
                 )
                 canvas.drawRect(0f, sy, w, sy + h, fadePaint)
