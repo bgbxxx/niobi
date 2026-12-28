@@ -1910,7 +1910,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 appendAgentCard(
                     "Готов к работе",
-                    "Переключай режим иконкой слева внизу: значок с галстуком — Агент (управляет смартфоном), иконка диалога — прямой Чат с ИИ. Нажми на любое сообщение для действий или удерживай для выбора нескольких."
+                    "Иконка слева внизу переключает Агента (управляет телефоном) и прямой Чат. Свайп вправо — история чатов и Настройки, свайп влево — «Пульт» с логами и сценариями. Нажми на сообщение для действий или удерживай для выбора нескольких."
                 )
             }
             return
@@ -2482,7 +2482,7 @@ class MainActivity : AppCompatActivity() {
                 if (effectiveMeta.searchQueries.isNotEmpty()) {
                     hasAny = true
                     metaBox.addView(TextView(this).apply {
-                        text = "Поиск Google: ${effectiveMeta.searchQueries.joinToString(", ")}"
+                        text = "Веб-поиск: ${effectiveMeta.searchQueries.joinToString(", ")}"
                         textSize = 11.5f
                         setTextColor(pal.onSecondaryContainer)
                         maxLines = 2

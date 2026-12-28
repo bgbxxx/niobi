@@ -249,6 +249,151 @@ object UpdateChecker {
             .trim()
     }
 
+    private fun extractMarkdownBodyHtml(html: String): String {
+        val openMatch = Regex(
+            """<div[^>]*class="[^"]*markdown-body[^"]*"[^>]*>""",
+            RegexOption.IGNORE_CASE
+        ).find(html) ?: return ""
+        val divTagRegex = Regex("</?div\\b[^>]*>", RegexOption.IGNORE_CASE)
+        var depth = 1
+        var cursor = openMatch.range.last + 1
+        while (cursor < html.length && depth > 0) {
+            val m = divTagRegex.find(html, cursor) ?: break
+            if (m.value.startsWith("</", ignoreCase = true)) {
+                depth--
+                if (depth == 0) {
+                    return html.substring(openMatch.range.last + 1, m.range.first)
+                }
+            } else if (!m.value.trimEnd().endsWith("/>")) {
+                depth++
+            }
+            cursor = m.range.last + 1
+        }
+        return ""
+    }
+
+    private fun htmlToReleaseMarkdown(rawHtml: String): String {
+        if (rawHtml.isBlank()) return ""
+        val pre = rawHtml
+            .replace(Regex("<a[^>]*class=\"[^\"]*anchor[^\"]*\"[^>]*>[\\s\\S]*?</a>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<h[1-3][^>]*>", RegexOption.IGNORE_CASE), "\n### ")
+            .replace(Regex("</h[1-3]>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("<li[^>]*>", RegexOption.IGNORE_CASE), "• ")
+            .replace(Regex("</li>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("</(?:p|div|h[4-6]|tr)>", RegexOption.IGNORE_CASE), "\n")
+        val spanned = android.text.Html.fromHtml(pre, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+        return spanned
+            .replace('\u00A0', ' ')
+            .replace(Regex("[ \\t]+\\n"), "\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+
+    private val RELEASE_SECTION_MD_RE = Regex("^###\\s+(.+)$")
+    private val RELEASE_SECTION_PLAIN_RE = Regex(
+        """^(?:Niobi(?:\s+Dev)?\s+)?v?\d+\.\d+(?:\.[0-9a-zA-Z]+)*(?:#\d+)?(?:\s*\([0-9a-f]{7}\))?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun filterReleaseNotesForCurrentVersion(
+        rawNotes: String,
+        localBuildNum: Int?,
+        localHash: String,
+        isUpToDate: Boolean
+    ): Pair<String, Int> {
+        val text = rawNotes.trim()
+        if (text.isEmpty()) return "" to 0
+
+        val sections = mutableListOf<Pair<String, String>>()
+        var curHeader: String? = null
+        val curBody = mutableListOf<String>()
+
+        for (raw in text.lines()) {
+            val trimmed = raw.trim()
+            val mdMatch = RELEASE_SECTION_MD_RE.matchEntire(trimmed)
+            val isPlainHeader = mdMatch == null &&
+                trimmed.isNotEmpty() &&
+                !trimmed.startsWith("•") &&
+                !trimmed.startsWith("-") &&
+                !trimmed.startsWith("*") &&
+                (trimmed.contains("#") || trimmed.startsWith("v", ignoreCase = true) || trimmed.startsWith("Niobi", ignoreCase = true)) &&
+                RELEASE_SECTION_PLAIN_RE.matches(trimmed)
+
+            if (mdMatch != null || isPlainHeader) {
+                if (curHeader != null) {
+                    val b = curBody.joinToString("\n").trim()
+                    if (b.isNotEmpty()) sections.add(curHeader to b)
+                }
+                curHeader = (mdMatch?.groupValues?.getOrNull(1) ?: trimmed).trim()
+                curBody.clear()
+            } else if (curHeader != null) {
+                curBody.add(raw.trimEnd())
+            }
+        }
+        if (curHeader != null) {
+            val b = curBody.joinToString("\n").trim()
+            if (b.isNotEmpty()) sections.add(curHeader to b)
+        }
+
+        if (sections.isEmpty()) {
+            return text.take(12_000) to (if (isUpToDate) 0 else 1)
+        }
+
+        if (isUpToDate) {
+            val (h, b) = sections.first()
+            return "### $h\n$b" to 0
+        }
+
+        val missed = mutableListOf<Pair<String, String>>()
+        for ((hdr, body) in sections) {
+            val secBuild = extractBuildNumber(hdr)
+            val secHash = extractCommitHash(hdr)
+            if (localBuildNum != null && secBuild != null) {
+                if (secBuild < localBuildNum) break
+                if (secBuild == localBuildNum && (localHash.isEmpty() || secHash.isEmpty() || secHash.equals(localHash, ignoreCase = true))) {
+                    break
+                }
+            } else if (localHash.isNotEmpty() && (
+                    (secHash.isNotEmpty() && secHash.equals(localHash, ignoreCase = true)) ||
+                        hdr.contains(localHash, ignoreCase = true)
+                    )
+            ) {
+                break
+            }
+            missed.add(hdr to body)
+        }
+
+        val chosen = missed.ifEmpty { listOf(sections.first()) }
+        val maxChars = 16_000
+        val out = StringBuilder()
+        var truncated = false
+        for ((idx, pair) in chosen.withIndex()) {
+            val block = "### ${pair.first}\n${pair.second}"
+            val sep = if (out.isNotEmpty()) "\n\n" else ""
+            if (idx > 0 && out.length + sep.length + block.length > maxChars) {
+                truncated = true
+                break
+            }
+            out.append(sep).append(block)
+        }
+        if (truncated) {
+            out.append("\n\n…полный список изменений доступен на GitHub.")
+        }
+        return out.toString() to chosen.size
+    }
+
+    private fun pluralizeUpdates(count: Int): String {
+        val mod100 = count % 100
+        val mod10 = count % 10
+        return when {
+            mod100 in 11..14 -> "обновлений"
+            mod10 == 1 -> "обновление"
+            mod10 in 2..4 -> "обновления"
+            else -> "обновлений"
+        }
+    }
+
     private fun extractApkLinkFromHtml(html: String, preferredHash: String = ""): Pair<String, String>? {
         val matches = Regex(
             """href=["'](/[^"']*/releases/download/[^"']+\.apk(?:\.enc)?)["']""",
@@ -303,11 +448,7 @@ object UpdateChecker {
         val tag = tagFromUrl.ifEmpty { rawTitle }
         val titleHash = extractCommitHash(rawTitle)
 
-        val notesMatch = Regex(
-            """<div[^>]*class="[^"]*markdown-body[^"]*"[^>]*>([\s\S]*?)</div>""",
-            RegexOption.IGNORE_CASE
-        ).find(html)
-        val notes = notesMatch?.groupValues?.getOrNull(1)?.let { htmlToPlainText(it) }.orEmpty()
+        val notes = htmlToReleaseMarkdown(extractMarkdownBodyHtml(html))
 
         var apkPair = extractApkLinkFromHtml(html, titleHash)
         if (apkPair == null && tag.isNotEmpty()) {
@@ -476,6 +617,13 @@ object UpdateChecker {
                             (info.tag.isNotEmpty() && !info.tag.equals("latest", ignoreCase = true) && !info.tag.equals("dev", ignoreCase = true) && currentVer.contains(info.tag.removePrefix("v"), ignoreCase = true))
                 }
 
+                val (displayNotes, missedCount) = filterReleaseNotesForCurrentVersion(
+                    rawNotes = info.notes,
+                    localBuildNum = localBuildNum,
+                    localHash = commitHash,
+                    isUpToDate = isSame
+                )
+
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                     onDone?.invoke()
@@ -485,12 +633,13 @@ object UpdateChecker {
                         channel = channel,
                         currentVer = currentVer,
                         latestTitle = info.title.ifEmpty { "Последний релиз" },
-                        notes = info.notes,
+                        notes = displayNotes,
                         apkUrl = info.apkUrl,
                         apkFileName = info.apkName,
                         htmlUrl = info.htmlUrl,
                         isUpToDate = isSame,
-                        isEncrypted = info.isEncrypted
+                        isEncrypted = info.isEncrypted,
+                        missedCount = missedCount
                     )
                 }
             } catch (e: Exception) {
@@ -515,7 +664,8 @@ object UpdateChecker {
         apkFileName: String,
         htmlUrl: String,
         isUpToDate: Boolean,
-        isEncrypted: Boolean = false
+        isEncrypted: Boolean = false,
+        missedCount: Int = 0
     ) {
         val pal = DynamicTheme.getPalette(activity)
         val d = activity.resources.displayMetrics.density
@@ -555,10 +705,26 @@ object UpdateChecker {
         card.addView(metaInfoTv)
 
         if (notes.isNotBlank()) {
-            val sv = ScrollView(activity).apply {
+            if (!isUpToDate && missedCount > 1) {
+                card.addView(TextView(activity).apply {
+                    text = "Изменения за $missedCount ${pluralizeUpdates(missedCount)}:"
+                    textSize = 12f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setTextColor(pal.primary)
+                    setPadding(dp(2), 0, 0, dp(6))
+                })
+            }
+            val sv = object : ScrollView(activity) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val maxH = (activity.resources.displayMetrics.heightPixels * 0.36f).toInt().coerceIn(dp(150), dp(290))
+                    val capped = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+                    super.onMeasure(widthMeasureSpec, capped)
+                }
+            }.apply {
+                isVerticalScrollBarEnabled = true
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(150)
+                    LinearLayout.LayoutParams.WRAP_CONTENT
                 )
                 background = GradientDrawable().apply {
                     setColor(pal.surfaceContainer)
@@ -566,11 +732,25 @@ object UpdateChecker {
                 }
                 setPadding(dp(12), dp(10), dp(12), dp(10))
             }
-            sv.addView(TextView(activity).apply {
-                text = notes.take(2000)
-                textSize = 12.5f
-                setTextColor(pal.onSurface)
-            })
+            val notesBox = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            try {
+                MarkdownRenderer.renderInto(activity, notesBox, notes, pal, isSelectable = true)
+            } catch (_: Throwable) {
+                notesBox.removeAllViews()
+                notesBox.addView(TextView(activity).apply {
+                    text = notes
+                    textSize = 12.5f
+                    setTextColor(pal.onSurface)
+                    setTextIsSelectable(true)
+                })
+            }
+            sv.addView(notesBox)
             card.addView(sv)
         }
 

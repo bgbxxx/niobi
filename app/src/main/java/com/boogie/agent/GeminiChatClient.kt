@@ -698,7 +698,7 @@ object GeminiChatClient {
             baseProviders
         }
         if (providers.isEmpty()) {
-            val err = "Не заданы API-ключи. Открой Настройки (или импортируй бэкап) и добавь ключ для Gemini, Groq, DeepSeek, OpenAI или Claude."
+            val err = "Не заданы API-ключи. Открой Настройки (или импортируй бэкап) и добавь ключ для Gemini, Groq, Mistral, NVIDIA, OpenRouter, DeepSeek, OpenAI, Claude или свой API."
             log("[CHAT-ERR] Список API-ключей пуст")
             return@withContext DirectChatResult(err, logBuf.toString(), isError = true, providerName = prefs.activeProvider.shortName)
         }
@@ -745,7 +745,7 @@ object GeminiChatClient {
             appendLine("- НИКОГДА не пиши, что ты не умеешь или не можешь генерировать изображения — у тебя есть встроенный генератор через маркер [[GEN_IMAGE: ...]]. Напиши 1 короткую фразу и добавь маркер.")
             if (!useSearch && allowClientWebSearch) {
                 appendLine("ПОИСК В ИНТЕРНЕТЕ:")
-                appendLine("- У тебя ЕСТЬ встроенный поиск в интернете. Если вопрос касается актуальных событий, новостей, цен, курсов, погоды, дат после 2025 года или фактов, в которых ты не уверен — верни ТОЛЬКО маркер:")
+                appendLine("- У тебя ЕСТЬ встроенный поиск в интернете. Если вопрос касается актуальных событий, новостей, цен, курсов, погоды, свежих дат/релизов или фактов, в которых ты не уверен — верни ТОЛЬКО маркер:")
                 appendLine("[[WEB_SEARCH: короткий точный поисковый запрос]]")
                 appendLine("- НИКОГДА не пиши, что у тебя нет доступа в интернет, и не предлагай переключаться в Агента ради поиска информации в сети — просто используй [[WEB_SEARCH: ...]].")
             }
