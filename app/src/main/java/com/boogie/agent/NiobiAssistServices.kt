@@ -27,6 +27,7 @@ data class AssistScreenContext(
 
     fun formatForPrompt(): String = buildString {
         appendLine("[КОНТЕКСТ ТЕКУЩЕГО ЭКРАНА (Цифровой помощник)]")
+        appendLine("Примечание: это фоновый снимок открытого экрана. Используй его ТОЛЬКО если запрос пользователя явно относится к тому, что на экране; для отвлечённых вопросов полностью игнорируй и не упоминай.")
         if (isHomeScreen) {
             appendLine("Открыт рабочий стол ($packageName)")
         } else {

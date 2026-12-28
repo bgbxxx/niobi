@@ -114,6 +114,16 @@ class AssistOverlayActivity : AppCompatActivity() {
     private val pickerRowRefs = mutableListOf<PickerRowRef>()
     private val pickerTimeFmt = SimpleDateFormat("dd MMM, HH:mm", Locale("ru"))
     private val pickerWsRegex = Regex("\\s+")
+    private val homeScreenCueRegex = Regex(
+        """(рабоч\w*\s+стол|домашн\w*\s+экран|виджет|иконк|ярлык|\bэкран\w*|какие\s+прилож\w*\s+(?:тут|здесь|на\s+экране|установлен))""",
+        RegexOption.IGNORE_CASE
+    )
+    private val screenContextCueRegex = Regex(
+        """(на\s+экране|с\s+экрана|по\s+экрану|что\s+на\s+экране|\bскрин\w*|(?<![А-Яа-яЁёA-Za-z0-9_])(?:тут|здесь|сверху|снизу|выше|ниже)(?![А-Яа-яЁёA-Za-z0-9_])|что\s+(?:тут|здесь|там|это|за\s+(?:прилож|сайт|окно|страниц|чат|пост|текст|бот|ошибк|песн|трек|чел|канал))|кто\s+(?:это|тут|здесь|он|она|они)(?![А-Яа-яЁёA-Za-z0-9_])|(?:этот|эта|это|эти|этого|этой|этом|эту|этих|текущ\w*|открыт\w*)\s+(?:экран\w*|страниц\w*|сайт\w*|вкладк\w*|прилож\w*|пост\w*|чат\w*|диалог\w*|переписк\w*|сообщен\w*|коммент\w*|текст\w*|стать\w*|видео|ролик\w*|фото|картинк\w*|анкет\w*|задач\w*|пример\w*|уравнен\w*|ошибк\w*|код\w*)|(?<![А-Яа-яЁёA-Za-z0-9_])(?:перевед\w*|перевод|перескаж\w*|резюмир\w*|резюме|суммариз\w*)(?![А-Яа-яЁёA-Za-z0-9_])|(?:что\s+(?:ему|ей|им)?\s*ответить|ответь\s+(?:ему|ей|им|на\s+(?:это|сообщен|коммент))|помоги\s+ответить|напиши\s+ответ|подскажи\s+ответ)|(?:объясни|проверь|исправь|реши|разбери|перепиши|оцени)\s+(?:это|что\s+тут|что\s+здесь|текст|задач\w*|пример\w*|уравнен\w*|решени\w*|код|ошибк\w*|сообщен\w*)|^(?:объясни|проверь|исправь|реши|разбери|ответь|кратко|правда\??|норм\??)[\s!?.,]*$|(?<![А-Яа-яЁёA-Za-z0-9_])(?:этот|эта|это|эти|этого|этой|этом|эту|этих)(?![А-Яа-яЁёA-Za-z0-9_]))""",
+        RegexOption.IGNORE_CASE
+    )
+    private val handleTokenRegex = Regex("@[A-Za-z0-9_]{3,}")
+    private val domainWordRegex = Regex("[a-z0-9]{4,}")
 
     private var activeChatJob: Job? = null
     private var activeReveal: CloudRevealController? = null
@@ -2022,6 +2032,34 @@ class AssistOverlayActivity : AppCompatActivity() {
         runOverlayChat(prompt, atts)
     }
 
+    private fun shouldAttachScreenContext(prompt: String, ctx: AssistScreenContext): Boolean {
+        if (ctx.packageName == packageName) return false
+        val p = prompt.trim()
+        if (p.isEmpty()) return true
+        if (ctx.isHomeScreen) return homeScreenCueRegex.containsMatchIn(p)
+        if (screenContextCueRegex.containsMatchIn(p)) return true
+
+        val pLow = p.lowercase(Locale.ROOT)
+        val screenLow = ctx.screenText.lowercase(Locale.ROOT)
+        if (screenLow.isNotEmpty()) {
+            for (m in handleTokenRegex.findAll(pLow)) {
+                if (screenLow.contains(m.value)) return true
+            }
+        }
+        val host = try {
+            android.net.Uri.parse(ctx.webUrl).host?.lowercase(Locale.ROOT).orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        if (host.isNotEmpty()) {
+            val genericHostParts = setOf("www", "com", "org", "net", "http", "https", "html", "mobile", "apps", "google", "play")
+            for (part in domainWordRegex.findAll(host).map { it.value }) {
+                if (part !in genericHostParts && pLow.contains(part)) return true
+            }
+        }
+        return false
+    }
+
     private fun runOverlayChat(prompt: String, atts: List<ChatAttachment>) {
         switchAnimGen++
         feedScroll.animate().cancel()
@@ -2054,9 +2092,9 @@ class AssistOverlayActivity : AppCompatActivity() {
         activeReveal = reveal
 
         val assistCtx = if (prior.isEmpty()) AssistContextHolder.getFresh(maxAgeMs = 90_000L) else null
-        val wantHome = Regex("""(рабоч\w*\s+стол|домашн\w*\s+экран|виджет|иконк|ярлык|\bэкран\w*|какие\s+прилож\w*\s+(?:тут|здесь|на\s+экране|установлен))""", RegexOption.IGNORE_CASE).containsMatchIn(prompt)
-        val promptForModel = if (assistCtx != null && assistCtx.packageName != packageName && (!assistCtx.isHomeScreen || wantHome)) {
-            "${assistCtx.formatForPrompt()}\n\nЗапрос пользователя: $prompt"
+        val attachScreenCtx = assistCtx != null && shouldAttachScreenContext(prompt, assistCtx)
+        val promptForModel = if (attachScreenCtx) {
+            "${assistCtx!!.formatForPrompt()}\n\nЗапрос пользователя: $prompt"
         } else {
             prompt
         }
