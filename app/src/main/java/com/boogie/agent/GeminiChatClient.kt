@@ -1447,6 +1447,7 @@ object GeminiChatClient {
                             }
                             val initialStreamBroken = streamBroken
                             var contFailed = false
+                            var contFallbackUsed = false
                             var contSourceModel503 = false
                             var contDnsAbort = false
                             val contFailedModels = HashSet<String>()
