@@ -14,6 +14,14 @@ COMMIT_HASH_RE = re.compile(r"(?:коммита\s+|\(|v?\d+\.\d+\.|Niobi_\d+\.\d
 LEGACY_FOOTER_RE = re.compile(r"^Сборка\s+(v?\S+(?:\s*\([0-9a-f]{7}\))?)\s*$", re.I)
 
 
+def read_version_base() -> str:
+    gp = pathlib.Path("gradle.properties")
+    if not gp.is_file():
+        return ""
+    m = re.search(r"(?m)^\s*NIOBI_VERSION_BASE\s*=\s*(\S+)", gp.read_text("utf-8", errors="replace"))
+    return m.group(1).strip() if m else ""
+
+
 def git_out(*args: str) -> str:
     r = sp.run(["git", *args], capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
@@ -80,7 +88,7 @@ def parse_existing_sections(raw_text: str) -> list[tuple[str, str]]:
     return []
 
 
-def collect_current_bullets(prev_tag_ref: str, max_commits: int) -> list[str]:
+def collect_current_bullets(prev_tag_ref: str, max_commits: int, version_base: str = "") -> list[str]:
     prev_sha = git_out("rev-parse", "--verify", prev_tag_ref) if prev_tag_ref else ""
     head_sha = git_out("rev-parse", "HEAD")
     has_prev_range = bool(prev_sha and head_sha and prev_sha != head_sha and git_out("merge-base", prev_sha, "HEAD"))
@@ -93,18 +101,30 @@ def collect_current_bullets(prev_tag_ref: str, max_commits: int) -> list[str]:
     lines: list[str] = []
     cl = pathlib.Path("CHANGELOG.md")
     if "CHANGELOG.md" in changed and cl.exists():
-        in_sec = False
+        sections_cl: list[tuple[str, list[str]]] = []
+        cur_h: str | None = None
+        cur_items: list[str] = []
         for raw in cl.read_text("utf-8", errors="replace").splitlines():
             s = raw.strip()
             if s.startswith("## "):
-                if in_sec:
-                    break
-                in_sec = True
-                continue
-            if in_sec and s:
+                if cur_h is not None and cur_items:
+                    sections_cl.append((cur_h, cur_items))
+                cur_h = s[3:].strip()
+                cur_items = []
+            elif cur_h is not None and s:
                 if s.startswith(("- ", "* ")):
                     s = "• " + s[2:].strip()
-                lines.append(s)
+                cur_items.append(s)
+        if cur_h is not None and cur_items:
+            sections_cl.append((cur_h, cur_items))
+        if sections_cl:
+            matched = None
+            if version_base:
+                for hdr_cl, items_cl in sections_cl:
+                    if re.search(rf"(?<![0-9.]){re.escape(version_base)}(?![0-9.])", hdr_cl):
+                        matched = items_cl
+                        break
+            lines = list(matched if matched is not None else sections_cl[0][1])
 
     if not lines:
         if has_prev_range:
@@ -131,18 +151,21 @@ def main() -> None:
     ap.add_argument("--prev-notes", default="")
     args = ap.parse_args()
 
-    ver = args.ver.strip() or "dev"
+    version_base = read_version_base()
+    ver = args.ver.strip() or (f"{version_base}.{args.sha.strip()}" if version_base and args.sha.strip() else "dev")
     sha = args.sha.strip()
     prev_tag = args.prev_tag.strip() or ("refs/tags/dev" if args.channel == "dev" else "refs/tags/latest")
     max_entries = MAX_ENTRIES_DEV if args.channel == "dev" else MAX_ENTRIES_STABLE
     max_commits = 12 if args.channel == "dev" else 15
 
     ver_clean = ver.removeprefix("v")
+    if version_base and not re.match(r"^\d+\.\d+", ver_clean):
+        ver_clean = f"{version_base}.{ver_clean}"
     cur_header = f"v{ver_clean} ({sha})" if sha and sha.lower() not in ver_clean.lower() else f"v{ver_clean}"
     cur_build = extract_build_num(cur_header)
     cur_hash = extract_hash(cur_header) or sha.lower()[:7]
 
-    bullets = collect_current_bullets(prev_tag, max_commits=max_commits)
+    bullets = collect_current_bullets(prev_tag, max_commits=max_commits, version_base=version_base)
     cur_body = "\n".join(bullets).strip() or "• Техническое обновление и исправления."
 
     prev_sections: list[tuple[str, str]] = []

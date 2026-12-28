@@ -126,6 +126,11 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
         """(поищи|загугл|прогугл|найди\s+в\s+(?:сети|инет|интернет)|проверь\s+(?:в\s+(?:сети|интернет\w*|инет\w*)|актуальн|курс|цен|погод|новост|лимит|тариф|инф|сайт|ссылк|расписан|наличи|верси|статус|дату)|чекн\w*\s+(?:в\s+(?:сети|интернет\w*|инет\w*)|актуальн|курс|цен|погод|новост|лимит|тариф|инф|сайт|ссылк|расписан|наличи|верси|статус|дату)|в\s+инет|в\s+интернет|в\s+сети|погод|новост|курс\s+(?:доллар|евро|валют|биткоин|рубл|ton|btc|eth)|(?<![А-Яа-яЁёA-Za-z0-9_])цен[аеуы](?![А-Яа-яЁёA-Za-z0-9_])|(?<![А-Яа-яЁёA-Za-z0-9_])стои[тм](?![А-Яа-яЁёA-Za-z0-9_])|тариф|подписк|free\s*tier|выш(?:ел|ла|ли)|202[6-9]|сегодня|вчера|завтра|(?<![А-Яа-яЁёA-Za-z0-9_])матч|расписан|сейчас\s+доступн)""",
         RegexOption.IGNORE_CASE
     )
+    private val EXPLICIT_WEB_REGEX = Regex(
+        """(поищи|загугл|прогугл|найди\s+в\s+(?:сети|инет|интернет)|проверь\s+в\s+(?:сети|интернет\w*|инет\w*)|чекн\w*\s+в\s+(?:сети|интернет\w*|инет\w*)|в\s+инет|в\s+интернет|в\s+сети|погод|новост|курс\s+(?:доллар|евро|валют|биткоин|рубл|ton|btc|eth)|сегодня|вчера|завтра|202[6-9])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val COMPARE_HINT_REGEX = Regex("(?<![А-Яа-яЁё])сравни\\w*", RegexOption.IGNORE_CASE)
     private val FILE_OR_IMG_REGEX = Regex(
         """(нарисуй|сгенерируй\s+(?:картин|изображ|фото|арт|баннер)|создай\s+файл|отредактируй\s+(?:фото|картин|файл)|\[\[)""",
         RegexOption.IGNORE_CASE
@@ -494,7 +499,8 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
             log("[ROUTER] 0ms (простой чат) -> tier=fast, think=0, search=false")
             return@withContext plan
         }
-        if (NiobiSelfKnowledge.isSelfRelated(cleanQ, emptyList()) && !WEB_HINT_REGEX.containsMatchIn(cleanQ)) {
+        val compareExternalInFreshChat = recentHistory.isEmpty() && COMPARE_HINT_REGEX.containsMatchIn(cleanQ)
+        if (NiobiSelfKnowledge.isSelfRelated(cleanQ, emptyList()) && !EXPLICIT_WEB_REGEX.containsMatchIn(cleanQ) && !compareExternalInFreshChat) {
             val plan = ChatRoutePlan(tier = ChatTier.FAST, thinkLevel = 0, needSearch = false, source = "local_self_0ms")
             log("[ROUTER] 0ms (о Niobi) -> tier=fast, think=0, search=false")
             return@withContext plan

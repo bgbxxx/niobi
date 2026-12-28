@@ -6,6 +6,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+fun getVersionBase(): String {
+    val prop = (project.findProperty("NIOBI_VERSION_BASE") as? String)?.trim().orEmpty()
+    if (prop.isNotEmpty()) return prop
+    val env = System.getenv("NIOBI_VERSION_BASE")?.trim().orEmpty()
+    return env.ifEmpty { "2.3" }
+}
+
 fun getBuildNumber(): String {
     val runNum = System.getenv("GITHUB_RUN_NUMBER")?.trim().orEmpty()
     return if (runNum.isNotEmpty() && runNum.all { it.isDigit() }) runNum else "local"
@@ -50,8 +57,10 @@ android {
         applicationId = "com.boogie.agent"
         minSdk = 29
         targetSdk = 34
+        val versionBase = getVersionBase()
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
-        versionName = "2.2.${getShortCommitHash()}#${getBuildNumber()}"
+        versionName = "$versionBase.${getShortCommitHash()}#${getBuildNumber()}"
+        buildConfigField("String", "VERSION_BASE", "\"$versionBase\"")
         buildConfigField("String", "BOOTSTRAP_KEYS_ENC", "\"${encodeBootstrapKeys()}\"")
     }
 

@@ -410,6 +410,10 @@ object GeminiChatClient {
         RegexOption.IGNORE_CASE
     )
     private val SELF_TOPIC_REGEX = Regex("(ниоби|niobi|пасхалк|easter)", RegexOption.IGNORE_CASE)
+    private val EXPLICIT_WEB_REGEX = Regex(
+        """(поищи|загугл|прогугл|найди\s+в\s+(?:сети|инет|интернет)|проверь\s+в\s+(?:сети|интернет\w*|инет\w*)|чекн\w*\s+в\s+(?:сети|интернет\w*|инет\w*)|в\s+инет|в\s+интернет|в\s+сети|погод|новост|курс\s+(?:доллар|евро|валют|биткоин|рубл|ton|btc|eth)|сегодня|вчера|завтра|202[6-9])""",
+        RegexOption.IGNORE_CASE
+    )
     private val HALLUCINATED_CATEGORY_REGEX = Regex("""(?<![А-Яа-яЁёA-Za-z0-9_])(?:игр[аеуыо]?|фильм[аеуыо]?|сериал[аеуыо]?|книг[аеуи]?|песн[яеюи]|аниме|мультфильм\w*|game|movie|anime)(?![А-Яа-яЁёA-Za-z0-9_])""", RegexOption.IGNORE_CASE)
 
     private fun isGeminiGoogleSearchCoolingDown(prefs: PrefsManager): Boolean {
@@ -1168,9 +1172,11 @@ object GeminiChatClient {
             val pTrim = userPrompt.substringAfter("Запрос пользователя:", userPrompt).trim().ifEmpty { userPrompt.trim() }
             // Включаем google_search только когда роутер или явный web-триггер просят свежие данные
             // (если поиск выключен, отвечающая модель всё равно может запросить его маркером [[WEB_SEARCH:...]])
-            val skipSearchForMedia = !allowClientWebSearch ||
-                (!routePlan.needSearch && !WEB_HINT_REGEX.containsMatchIn(pTrim)) ||
-                (SELF_TOPIC_REGEX.containsMatchIn(pTrim) && !WEB_HINT_REGEX.containsMatchIn(pTrim))
+            val explicitWebRequest = EXPLICIT_WEB_REGEX.containsMatchIn(pTrim)
+            val isSelfOnly = SELF_TOPIC_REGEX.containsMatchIn(pTrim) && !explicitWebRequest
+            val wantSearch = allowClientWebSearch &&
+                (routePlan.needSearch || (!isSelfOnly && explicitWebRequest))
+            val skipSearchForMedia = !wantSearch
 
             val effModelsToTry = ArrayList<String>().apply {
                 if (strictMode) {
@@ -1368,8 +1374,7 @@ object GeminiChatClient {
                                     return@use
                                 }
                                 if (attemptSearch && (code == 400 || code == 403 || code == 429)) {
-                                    val canFastHandOffToWebSearch = allowClientWebSearch &&
-                                        (routePlan.needSearch || WEB_HINT_REGEX.containsMatchIn(pTrim))
+                                    val canFastHandOffToWebSearch = wantSearch
                                     if (code == 400) {
                                         modelAllowsSearch = false
                                         searchFailedThisRequest = true

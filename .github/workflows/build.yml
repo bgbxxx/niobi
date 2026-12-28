@@ -80,8 +80,9 @@ jobs:
           APK="app/build/outputs/apk/release/app-release.apk"
           SHORT_SHA=${GITHUB_SHA::7}
           META="$(dirname "$APK")/output-metadata.json"
+          VERSION_BASE=$(python3 -c 'import pathlib,re; m=re.search(r"(?m)^\s*NIOBI_VERSION_BASE\s*=\s*(\S+)", pathlib.Path("gradle.properties").read_text("utf-8","replace")); print(m.group(1) if m else "")' 2>/dev/null || true)
           VER=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["elements"][0].get("versionName","").strip())' "$META" 2>/dev/null || true)
-          VER=${VER:-$SHORT_SHA}
+          VER=${VER:-${VERSION_BASE:+${VERSION_BASE}.}${SHORT_SHA}}
           SAFE_VER=$(echo "$VER" | tr ' /#' '___')
           APK_NAME="Niobi_${SAFE_VER}.apk"
           cp "$APK" "$APK_NAME"
@@ -99,6 +100,7 @@ jobs:
           gh release view latest --json body -q .body > prev_notes_stable.txt 2>/dev/null || true
           python3 .github/scripts/gen_release_notes.py "$VER" "$SHORT_SHA" --channel dev --prev-tag refs/tags/dev --prev-notes prev_notes_dev.txt > release_notes_dev.txt
           python3 .github/scripts/gen_release_notes.py "$VER" "$SHORT_SHA" --channel stable --prev-tag refs/tags/latest --prev-notes prev_notes_stable.txt > release_notes_stable.txt
+          echo "version_base=$VERSION_BASE" >> "$GITHUB_OUTPUT"
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "stable_title=$STABLE_TITLE" >> "$GITHUB_OUTPUT"
           echo "dev_title=$DEV_TITLE" >> "$GITHUB_OUTPUT"

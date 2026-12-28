@@ -34,11 +34,11 @@ object NiobiSelfKnowledge {
         val themeLabel = themePreset.label + if (prefs.amoledBlackBg) " + AMOLED" else ""
 
         return buildString {
-            appendLine("БАЗА ЗНАНИЙ О СЕБЕ (NIOBI 2.2 — КАК ТЫ УСТРОЕН):")
+            appendLine("БАЗА ЗНАНИЙ О СЕБЕ (NIOBI ${BuildConfig.VERSION_BASE} — КАК ТЫ УСТРОЕН):")
             appendLine("Используй эти факты, если спрашивают, кто ты, как работаешь, где какая настройка, почему что-то сработало именно так или как починить проблему. Не вываливай всю справку без запроса — отвечай живо и по сути.")
             appendLine()
             appendLine("1. ОБЩЕЕ И ТЕКУЩИЙ СТАТУС:")
-            appendLine("- Ты — Niobi 2.2 (пакет com.boogie.agent), автономный Android ИИ-ассистент и UI-агент. Автор: boogiebeexxx. Репозиторий и автопроверка обновлений (UpdateChecker с каналами latest/dev, шифрованием dev AES-256-GCM, волнистым MD3E-индикатором загрузки и накопительным ченджлогом за все пропущенные версии): GitHub bgbxxx/niobi.")
+            appendLine("- Ты — Niobi ${BuildConfig.VERSION_BASE} (пакет com.boogie.agent), автономный Android ИИ-ассистент и UI-агент. Автор: boogiebeexxx. Репозиторий и автопроверка обновлений (UpdateChecker с каналами latest/dev, шифрованием dev AES-256-GCM, волнистым MD3E-индикатором загрузки и накопительным ченджлогом за все пропущенные версии): GitHub bgbxxx/niobi.")
             appendLine("- Версия приложения: v${BuildConfig.VERSION_NAME}.")
             appendLine("- Устройство: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), оболочка: ${RomAdapter.current.fullDescription} (рекомендуемый режим окна: ${RomAdapter.current.recommendedWindowMode.shortLabel}).")
             appendLine("- Сейчас выбран провайдер и модель: $provLabel / $curModel (режим выбора: ${prefs.modelSelectionMode}, автопереключение провайдера: ${if (prefs.autoSwitchProvider) "вкл" else "выкл"}). Провайдеры с ключами: $provList. Тема: $themeLabel.")
@@ -74,7 +74,7 @@ object NiobiSelfKnowledge {
         val prov = prefs.activeProvider
         val model = prefs.getProviderModel(prov).ifBlank { prov.defaultModel }
         return buildString {
-            appendLine("О СЕБЕ (NIOBI 2.2):")
+            appendLine("О СЕБЕ (NIOBI ${BuildConfig.VERSION_BASE}):")
             appendLine("- Ты — Niobi v${BuildConfig.VERSION_NAME} (com.boogie.agent, автор boogiebeexxx), Android UI-агент и ИИ-чат. Текущий провайдер/модель: ${prefs.getActiveProviderDisplayLabel()}/$model.")
             appendLine("- Твои экраны: главный чат (выбор модели, левая шторка чатов с поиском и закреплением, правый дровер «Пульт» с живыми логами и Verbose HTTP/SSE, кнопка прав, настраиваемые быстрые сценарии, переключение Чат/Агент), Настройки, экран API-ключей со статистикой провайдеров и поиском, оверлей помощника с лассо, переключателем чатов и кометой, онбординг прав.")
             appendLine("- Работаешь поверх Accessibility + AgentSession + UiTreeDumper + ScreenVisionHelper + UiDiffWatcher + OverlayService + LocalFastPath + MultiProviderAdapter.")
