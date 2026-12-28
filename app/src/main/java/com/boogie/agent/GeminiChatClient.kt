@@ -57,6 +57,7 @@ object GeminiChatClient {
     private const val CASCADE_READ_TIMEOUT_MS = 14_000L
     private const val MAX_GEMINI_503_BEFORE_PROVIDER_SWITCH = 3
     private const val GEMINI_503_TIME_BUDGET_MS = 45_000L
+    private const val SLOW_STREAM_DROP_MS = 15_000L
 
     private fun computeEscalatedSearchCooldownMs(bucket: String): Long {
         val streak = search429Streaks.merge(bucket, 1) { old, inc -> (old + inc).coerceAtMost(4) } ?: 1
@@ -1257,6 +1258,7 @@ object GeminiChatClient {
             var search429Errors = 0
             var overloadErrors = 0
             var had503ThisModel = false
+            var slowStreamDrop = false
             var modelOverloadMs = 0L
             var transportErrors = 0
             var notFoundErrors = 0
@@ -1310,6 +1312,7 @@ object GeminiChatClient {
                         .post(reqBodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
 
+                    val wasHttp1BeforeReq = System.currentTimeMillis() < forceHttp1UntilMs
                     val call = resolveChatClientForAttempt(timeoutMul, consecutive503Models).newCall(req)
                     val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                         if (cause != null) call.cancel()
@@ -1554,6 +1557,7 @@ object GeminiChatClient {
                             var contSourceModel503 = false
                             var contDnsAbort = false
                             val contFailedModels = HashSet<String>()
+                            val contFailedBuckets = HashSet<ModelBucket>()
                             var currentContModel = model
                             var currentContKey = apiKey
 
@@ -1573,15 +1577,25 @@ object GeminiChatClient {
                             fun pickNextContFallback(): Pair<String, String>? {
                                 if (strictMode) return null
                                 val nowC = System.currentTimeMillis()
+                                var bestPair: Pair<String, String>? = null
+                                var bestScore = Int.MAX_VALUE
                                 for (cand in effModelsToTry) {
                                     if (cand == currentContModel || cand in contFailedModels) continue
                                     if ((GeminiApiClient.modelBlockedUntilMs["gemini|$cand"] ?: 0L) > nowC) continue
                                     if ((modelOverloadedUntilMs[cand] ?: 0L) > nowC) continue
                                     if (ModelAvailabilityTester.isFreshlyUnavailable("gemini", cand, nowC)) continue
                                     val candKey = pickContKey(cand) ?: continue
-                                    return cand to candKey
+                                    val b = classifyModelBucket(cand)
+                                    var score = 0
+                                    if (b in contFailedBuckets) score += 45
+                                    if (b.isAlias) score += 15
+                                    if (ModelAvailabilityTester.isFreshlyOk("gemini", cand, nowC)) score -= 10
+                                    if (score < bestScore) {
+                                        bestScore = score
+                                        bestPair = cand to candKey
+                                    }
                                 }
-                                return null
+                                return bestPair
                             }
 
                             var nextJoinNeedsSpace = acc.isNotEmpty() && acc.last() == ' '
@@ -1607,29 +1621,36 @@ object GeminiChatClient {
                                     put("role", "user")
                                     put("parts", JSONArray().put(JSONObject().put("text", "Продолжи свой предыдущий ответ ровно с места обрыва, без повторения уже написанного текста и без вступлений.")))
                                 })
-                                val contPayload = JSONObject().apply {
-                                    put("systemInstruction", JSONObject().apply {
-                                        put("parts", JSONArray().put(JSONObject().put("text", buildSysPrompt(useSearch = false))))
-                                    })
-                                    put("contents", contContents)
-                                    put("safetySettings", JSONArray().apply {
-                                        listOf(
-                                            "HARM_CATEGORY_HARASSMENT",
-                                            "HARM_CATEGORY_HATE_SPEECH",
-                                            "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-                                            "HARM_CATEGORY_DANGEROUS_CONTENT"
-                                        ).forEach { cat ->
-                                            put(JSONObject().apply {
-                                                put("category", cat)
-                                                put("threshold", "BLOCK_NONE")
-                                            })
-                                        }
-                                    })
-                                    put("generationConfig", JSONObject().apply {
-                                        put("temperature", 0.7)
-                                        put("maxOutputTokens", 8192)
-                                    })
-                                }.toString()
+                                fun buildContPayload(targetEffModel: String): String {
+                                    val contSupportsThinking = !targetEffModel.contains("2.0", ignoreCase = true) &&
+                                        targetEffModel !in noThinkingChatModels
+                                    return JSONObject().apply {
+                                        put("systemInstruction", JSONObject().apply {
+                                            put("parts", JSONArray().put(JSONObject().put("text", buildSysPrompt(useSearch = false))))
+                                        })
+                                        put("contents", contContents)
+                                        put("safetySettings", JSONArray().apply {
+                                            listOf(
+                                                "HARM_CATEGORY_HARASSMENT",
+                                                "HARM_CATEGORY_HATE_SPEECH",
+                                                "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+                                                "HARM_CATEGORY_DANGEROUS_CONTENT"
+                                            ).forEach { cat ->
+                                                put(JSONObject().apply {
+                                                    put("category", cat)
+                                                    put("threshold", "BLOCK_NONE")
+                                                })
+                                            }
+                                        })
+                                        put("generationConfig", JSONObject().apply {
+                                            put("temperature", 0.7)
+                                            put("maxOutputTokens", 8192)
+                                            if (contSupportsThinking) {
+                                                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                                            }
+                                        })
+                                    }.toString()
+                                }
 
                                 if (currentContModel in contFailedModels) {
                                     val switched = pickNextContFallback()
@@ -1649,9 +1670,11 @@ object GeminiChatClient {
                                 var chunkSucceeded = false
                                 var lastContErr = ""
                                 var contTries = 0
+                                var contLoopSteps = 0
                                 var keyRetriedOnCurrent = false
 
-                                while (isActive && contTries < 3) {
+                                while (isActive && contTries < 3 && contLoopSteps < 6) {
+                                    contLoopSteps++
                                     contTries++
                                     val tryModel = currentContModel
                                     val tryKey = currentContKey
@@ -1663,15 +1686,16 @@ object GeminiChatClient {
                                     }
                                     val contReq = Request.Builder()
                                         .url(cUrl)
-                                        .post(contPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                                        .post(buildContPayload(cEffModel).toRequestBody("application/json; charset=utf-8".toMediaType()))
                                         .build()
-                                    val contCall = resolveChatClient(timeoutMul).newCall(contReq)
+                                    val contCall = resolveChatClientForAttempt(timeoutMul, consecutive503 = 1).newCall(contReq)
                                     val contCancel = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                                         if (cause != null) contCall.cancel()
                                     }
                                     partAcc = StringBuilder()
                                     nextFinish = ""
                                     nextBroken = false
+                                    var wantNoThinkingRetry = false
                                     var wantKeyRetry = false
                                     var wantModelFallback = false
                                     try {
@@ -1736,11 +1760,25 @@ object GeminiChatClient {
                                                 lastContErr = "HTTP $cCode ($cEffModel)"
                                                 val nowErr = System.currentTimeMillis()
                                                 when (cCode) {
+                                                    400 -> {
+                                                        if (cErrBody.contains("thinking", ignoreCase = true) && cEffModel !in noThinkingChatModels) {
+                                                            noThinkingChatModels.add(cEffModel)
+                                                            contTries = (contTries - 1).coerceAtLeast(0)
+                                                            wantNoThinkingRetry = true
+                                                            log("[CHAT-CONT] $cEffModel не поддерживает thinkingConfig — повторяю без него")
+                                                            return@use
+                                                        }
+                                                        contFailedModels.add(tryModel)
+                                                        contFailedBuckets.add(classifyModelBucket(tryModel))
+                                                        wantModelFallback = true
+                                                    }
                                                     429 -> {
                                                         if (cErrBody.contains("limit: 0", ignoreCase = true)) {
                                                             modelOverloadedUntilMs[tryModel] = nowErr + GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
                                                             GeminiApiClient.markModelBlocked("gemini|$tryModel", GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS)
                                                             contFailedModels.add(tryModel)
+                                                            contFailedBuckets.add(classifyModelBucket(tryModel))
+                                                            contTries = (contTries - 1).coerceAtLeast(0)
                                                             wantModelFallback = true
                                                         } else {
                                                             val isDaily = cErrBody.contains("PerDay", ignoreCase = true) ||
@@ -1751,6 +1789,7 @@ object GeminiChatClient {
                                                                 wantKeyRetry = true
                                                             } else {
                                                                 contFailedModels.add(tryModel)
+                                                                contFailedBuckets.add(classifyModelBucket(tryModel))
                                                                 wantModelFallback = true
                                                             }
                                                         }
@@ -1759,6 +1798,7 @@ object GeminiChatClient {
                                                         modelOverloadedUntilMs[tryModel] = nowErr + MODEL_503_COOLDOWN_MS
                                                         if (tryModel == model) contSourceModel503 = true
                                                         contFailedModels.add(tryModel)
+                                                        contFailedBuckets.add(classifyModelBucket(tryModel))
                                                         wantModelFallback = true
                                                     }
                                                     404 -> {
@@ -1766,10 +1806,13 @@ object GeminiChatClient {
                                                             GeminiApiClient.markModelBlocked("gemini|$tryModel", GeminiApiClient.NOT_FOUND_COOLDOWN_MS)
                                                         }
                                                         contFailedModels.add(tryModel)
+                                                        contFailedBuckets.add(classifyModelBucket(tryModel))
+                                                        contTries = (contTries - 1).coerceAtLeast(0)
                                                         wantModelFallback = true
                                                     }
                                                     else -> {
                                                         contFailedModels.add(tryModel)
+                                                        contFailedBuckets.add(classifyModelBucket(tryModel))
                                                         wantModelFallback = true
                                                     }
                                                 }
@@ -1786,11 +1829,16 @@ object GeminiChatClient {
                                             break
                                         }
                                         lastContErr = "${cEx.javaClass.simpleName}: ${cEx.message?.take(80)}"
-                                        if (cEx is java.net.SocketTimeoutException || cEx is java.io.InterruptedIOException) {
+                                        if (isTlsOrStreamResetError(cEx)) {
+                                            try { client.connectionPool.evictAll() } catch (_: Exception) {}
+                                            forceHttp1UntilMs = System.currentTimeMillis() + HTTP1_FALLBACK_COOLDOWN_MS
+                                        }
+                                        if (cEx is java.net.SocketTimeoutException || cEx is java.io.InterruptedIOException || isTlsOrStreamResetError(cEx)) {
                                             modelOverloadedUntilMs[tryModel] = System.currentTimeMillis() + MODEL_503_COOLDOWN_MS
                                             if (tryModel == model) contSourceModel503 = true
                                         }
                                         contFailedModels.add(tryModel)
+                                        contFailedBuckets.add(classifyModelBucket(tryModel))
                                         wantModelFallback = true
                                         log("[CHAT-CONT] Ошибка дописывания ($lastContErr)")
                                     } finally {
@@ -1798,6 +1846,9 @@ object GeminiChatClient {
                                     }
 
                                     if (chunkSucceeded) break
+                                    if (wantNoThinkingRetry) {
+                                        continue
+                                    }
                                     if (wantKeyRetry) {
                                         val altKey = pickContKey(tryModel, excludeKey = tryKey)
                                         if (altKey != null) {
@@ -1939,6 +1990,7 @@ object GeminiChatClient {
                             break
                         }
                         if (isTlsOrStreamResetError(e)) {
+                            val excDurMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                             transportErrors++
                             try { client.connectionPool.evictAll() } catch (_: Exception) {}
                             val nowTls = System.currentTimeMillis()
@@ -1946,6 +1998,10 @@ object GeminiChatClient {
                                 log("[CHAT-NET] Сбой TLS/HTTP2 (${e.javaClass.simpleName}) — сброс сокетов и переход на HTTP/1.1 на 10 мин")
                             }
                             forceHttp1UntilMs = nowTls + HTTP1_FALLBACK_COOLDOWN_MS
+                            if (wasHttp1BeforeReq && excDurMs >= SLOW_STREAM_DROP_MS) {
+                                slowStreamDrop = true
+                                modelOverloadMs += excDurMs
+                            }
                             lastError = "Сбой TLS/HTTP2 ($effModel): ${e.javaClass.simpleName}"
                             shouldDelay = true
                         } else if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) {
@@ -1978,12 +2034,28 @@ object GeminiChatClient {
                     break
                 }
 
-                if (transportErrors >= 2) {
-                    modelOverloadedUntilMs[model] = System.currentTimeMillis() + MODEL_TRANSPORT_COOLDOWN_MS
+                if (slowStreamDrop || transportErrors >= 2) {
+                    val cdMs = if (slowStreamDrop) MODEL_503_COOLDOWN_MS else MODEL_TRANSPORT_COOLDOWN_MS
+                    modelOverloadedUntilMs[model] = System.currentTimeMillis() + cdMs
                     consecutiveTransportFailModels++
-                    log("[CHAT-FALLBACK] 2 сетевых/TLS-обрыва на $model — переключаю модель")
-                    if (consecutiveTransportFailModels >= 2 && hasOtherProviders) {
-                        log("[CHAT-PROVIDER] Серия TLS-обрывов до Google API — пробую следующий провайдер")
+                    if (slowStreamDrop) {
+                        consecutive503Models++
+                        val effDropMs = if (modelOverloadMs > 0L) modelOverloadMs else (System.currentTimeMillis() - modelLoopStartMs).coerceAtLeast(0L)
+                        totalGeminiOverloadMs += effDropMs
+                        val b = classifyModelBucket(model)
+                        failed503Buckets.add(b)
+                        failed503TierKeys.add(b.tierKey)
+                        log("[CHAT-FALLBACK] Долгий обрыв стрима на $model (${effDropMs / 1000L}с) — сразу переключаю модель")
+                    } else {
+                        log("[CHAT-FALLBACK] 2 сетевых/TLS-обрыва на $model — переключаю модель")
+                    }
+                    val budgetMs = (GEMINI_503_TIME_BUDGET_MS * timeoutMul).toLong()
+                    if (!strictMode && hasOtherProviders &&
+                        (consecutiveTransportFailModels >= 2 ||
+                            consecutive503Models >= MAX_GEMINI_503_BEFORE_PROVIDER_SWITCH ||
+                            (consecutive503Models >= 2 && totalGeminiOverloadMs >= budgetMs))
+                    ) {
+                        log("[CHAT-PROVIDER] Серия обрывов/перегрузок до Google API — пробую следующий провайдер")
                         geminiTransportFailed = true
                     }
                     break

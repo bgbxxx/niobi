@@ -974,6 +974,18 @@ class MainActivity : AppCompatActivity() {
                             targetBodyTv = bTv
                             targetHooks = savedHooks
                         } else {
+                            val latestSess = ChatHistoryStore.getSession(this@MainActivity, targetSid)
+                            if (latestSess != null) {
+                                val priorMsgs = if (savedMsg != null) {
+                                    latestSess.messages.filter { it.id != savedMsg.id }
+                                } else {
+                                    latestSess.messages.toList()
+                                }
+                                val priorSess = latestSess.copy(messages = priorMsgs.toMutableList())
+                                if (priorMsgs.isNotEmpty() && isRenderedSessionOutOfSync(priorSess)) {
+                                    renderSession(priorSess)
+                                }
+                            }
                             if (hasPlaceholderCard) {
                                 clearChatViews()
                                 hasPlaceholderCard = false
@@ -1023,10 +1035,19 @@ class MainActivity : AppCompatActivity() {
             AgentState.historyRevision.collect { rev ->
                 if (rev != seenRev) {
                     seenRev = rev
+                    val prevSid = activeSessionId
                     val cur = ChatHistoryStore.getOrCreateActiveSession(this@MainActivity, activeSessionId)
+                    val sessionReplaced = cur.id != prevSid
                     activeSessionId = cur.id
-                    prefs.lastSessionId = activeSessionId
-                    if (activeLiveBodyTv == null && !isChatStreaming && attachedHubSessionId == null) renderSession(cur)
+                    val isResumedNow = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    if (isResumedNow && sessionReplaced) {
+                        prefs.lastSessionId = activeSessionId
+                    }
+                    if (isResumedNow && activeLiveBodyTv == null && !isChatStreaming && attachedHubSessionId == null) {
+                        if (sessionReplaced || isRenderedSessionOutOfSync(cur)) {
+                            renderSession(cur)
+                        }
+                    }
                     drawerController.refreshSessions(activeSessionId)
                 }
             }
@@ -1411,16 +1432,22 @@ class MainActivity : AppCompatActivity() {
         val flow = ChatStreamHub.getStreamFlow(sessionId) ?: return
         val initial = flow.value
         if (initial.status != HubStreamStatus.RUNNING) {
-            if (initial.status == HubStreamStatus.COMPLETED && initial.savedMessageId.isNotBlank()) {
-                val alreadyShown = messageItems.any { it.getMessageId() == initial.savedMessageId }
-                if (!alreadyShown) {
-                    ChatHistoryStore.getSession(this, sessionId)?.let { renderSession(it) }
+            ChatHistoryStore.getSession(this, sessionId)?.let { sess ->
+                if (isRenderedSessionOutOfSync(sess)) {
+                    renderSession(sess)
                 }
             }
             return
         }
 
         detachHubStream(resetStreamingUi = false)
+        if (reuseCard == null) {
+            ChatHistoryStore.getSession(this, sessionId)?.let { sess ->
+                if (isRenderedSessionOutOfSync(sess)) {
+                    renderSession(sess)
+                }
+            }
+        }
         if (hasPlaceholderCard) {
             clearChatViews()
             hasPlaceholderCard = false
@@ -1703,23 +1730,10 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleShareIntent(intent)
-        val openSid = intent.getStringExtra(EXTRA_OPEN_SESSION_ID)
+        val openSid = intent.getStringExtra(EXTRA_OPEN_SESSION_ID)?.trim()
         if (!openSid.isNullOrBlank()) {
             intent.removeExtra(EXTRA_OPEN_SESSION_ID)
-            window.decorView.post {
-                isChatMode = true
-                updateModeUi()
-                if (openSid == activeSessionId) {
-                    val cur = ChatHistoryStore.getSession(this, openSid)
-                    if (cur != null && !isChatStreaming) {
-                        renderSession(cur)
-                    }
-                    attachHubStreamIfActive(openSid)
-                    drawerController.refreshSessions(activeSessionId)
-                } else {
-                    selectSession(openSid)
-                }
-            }
+            openSessionFromExternal(openSid, forceChatMode = true)
         }
         if (intent.getBooleanExtra(EXTRA_LAUNCH_VOICE, false)) {
             intent.removeExtra(EXTRA_LAUNCH_VOICE)
@@ -1753,10 +1767,21 @@ class MainActivity : AppCompatActivity() {
         refreshModelSubtitle()
         rebuildQuickScenarioChips()
         val latestSid = prefs.lastSessionId
-        if (latestSid.isNotBlank() && latestSid != activeSessionId && !isChatStreaming && activeLiveBodyTv == null) {
-            ChatHistoryStore.getSession(this, latestSid)?.let { sess ->
-                activeSessionId = sess.id
-                renderSession(sess)
+        if (activeLiveBodyTv == null) {
+            if (latestSid.isNotBlank() && latestSid != activeSessionId && !isChatStreaming) {
+                ChatHistoryStore.getSession(this, latestSid)?.let { sess ->
+                    activeSessionId = sess.id
+                    renderSession(sess)
+                }
+            } else if (activeSessionId.isNotBlank()) {
+                ChatHistoryStore.getSession(this, activeSessionId)?.let { sess ->
+                    if (isRenderedSessionOutOfSync(sess)) {
+                        if (attachedHubSessionId == activeSessionId || isChatStreaming) {
+                            detachHubStream(resetStreamingUi = true)
+                        }
+                        renderSession(sess)
+                    }
+                }
             }
         }
         if (activeSessionId.isNotBlank()) {
@@ -1784,12 +1809,53 @@ class MainActivity : AppCompatActivity() {
         drawerController.refreshSessions(activeSessionId)
     }
 
-    private fun selectSession(sessionId: String) {
+    private fun isRenderedSessionOutOfSync(session: ChatSession): Boolean {
+        if (session.messages.isEmpty()) {
+            return !hasPlaceholderCard && messageItems.isNotEmpty()
+        }
+        if (hasPlaceholderCard) return true
+        val renderedIds = messageItems.mapNotNull { it.getMessageId().takeIf { id -> id.isNotBlank() } }
+        if (renderedIds.size != session.messages.size) return true
+        for (i in session.messages.indices) {
+            if (renderedIds[i] != session.messages[i].id) return true
+        }
+        return false
+    }
+
+    private fun openSessionFromExternal(sessionId: String, forceChatMode: Boolean) {
+        if (forceChatMode) {
+            isChatMode = true
+            updateModeUi()
+        }
         if (sessionId == activeSessionId) {
+            val cur = ChatHistoryStore.getSession(this, sessionId)
+            if (cur != null && isRenderedSessionOutOfSync(cur)) {
+                if (attachedHubSessionId == sessionId || isChatStreaming) {
+                    detachHubStream(resetStreamingUi = true)
+                }
+                renderSession(cur)
+            }
+            attachHubStreamIfActive(sessionId)
+            if (::drawerController.isInitialized) {
+                drawerController.refreshSessions(activeSessionId)
+            }
+        } else {
+            selectSession(sessionId)
+        }
+    }
+
+    private fun selectSession(sessionId: String) {
+        val target = ChatHistoryStore.getSession(this, sessionId) ?: return
+        if (sessionId == activeSessionId) {
+            if (isRenderedSessionOutOfSync(target)) {
+                if (attachedHubSessionId == sessionId || isChatStreaming) {
+                    detachHubStream(resetStreamingUi = true)
+                }
+                renderSession(target)
+            }
             attachHubStreamIfActive(sessionId)
             return
         }
-        val target = ChatHistoryStore.getSession(this, sessionId) ?: return
         cancelLocalChatJobOnly()
         activeTypewriter?.cancel()
         activeLiveHeaderTv = null
