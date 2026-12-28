@@ -69,7 +69,7 @@ object ChatStreamHub {
         attachments: List<ChatAttachment>,
         initialHeader: String = "Niobi • думаю...",
         replaceLastReport: Boolean = false,
-        includeModelInHeader: Boolean = true
+        includeModelInHeader: Boolean = false
     ): StateFlow<HubStreamState> {
         val ctx = appContext.applicationContext
         cancel(sessionId, savePartial = false)
@@ -185,7 +185,7 @@ object ChatStreamHub {
                         "(Генерация остановлена)"
                     }
                     val liveLogs = GeminiChatClient.getLiveLogSnapshot()
-                    val stopHeader = stateFlow.value.header.ifBlank { "Niobi" }
+                    val stopHeader = stateFlow.value.header.substringBefore(" • ").trim().ifBlank { "Niobi" }
                     val savedMsg = withContext(NonCancellable) {
                         val m = if (replaceLastReport) {
                             ChatHistoryStore.replaceLastAgentReport(
