@@ -61,6 +61,8 @@ object MediaPickerSheet {
         val dp: (Int) -> Int = { (it * d).toInt() }
         val screenW = activity.resources.displayMetrics.widthPixels
         val screenH = activity.resources.displayMetrics.heightPixels
+        val isLandscape = screenW > screenH
+        val sheetHeightPx = (screenH * if (isLandscape) 0.86f else 0.68f).toInt()
 
         val dialog = BottomSheetDialog(activity)
         val dismissed = AtomicBoolean(false)
@@ -88,7 +90,7 @@ object MediaPickerSheet {
             }
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (screenH * 0.68f).toInt()
+                sheetHeightPx
             )
             setPadding(dp(12), dp(10), dp(12), dp(12))
         }
@@ -295,8 +297,9 @@ object MediaPickerSheet {
             }
 
             val items = mutableListOf<GalleryItem>()
+            val spanCount = if (isLandscape) 6 else 4
             val cellGap = dp(4)
-            val cellSize = ((screenW - dp(24) - cellGap * 3) / 4).coerceAtLeast(dp(72))
+            val cellSize = ((screenW - dp(24) - cellGap * (spanCount - 1)) / spanCount).coerceAtLeast(dp(64))
 
             class MediaVH(
                 val container: FrameLayout,
@@ -458,7 +461,7 @@ object MediaPickerSheet {
             }
 
             val rv = RecyclerView(activity).apply {
-                layoutManager = GridLayoutManager(activity, 4)
+                layoutManager = GridLayoutManager(activity, spanCount)
                 this.adapter = adapter
                 setHasFixedSize(true)
                 overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -566,6 +569,7 @@ object MediaPickerSheet {
             sheet?.setBackgroundColor(Color.TRANSPARENT)
             if (sheet != null) {
                 val behavior = BottomSheetBehavior.from(sheet)
+                behavior.peekHeight = sheetHeightPx
                 behavior.state = BottomSheetBehavior.STATE_EXPANDED
                 behavior.skipCollapsed = true
             }

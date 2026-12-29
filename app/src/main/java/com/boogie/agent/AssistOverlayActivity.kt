@@ -2,9 +2,12 @@ package com.boogie.agent
 
 import kotlinx.coroutines.flow.first
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -22,6 +25,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
@@ -48,6 +52,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var scrimView: View
+    private lateinit var landscapeZoneBlurView: LandscapeZoneBlurView
     private lateinit var edgeGlowView: AssistEdgeGlowView
     private lateinit var lassoView: AssistLassoView
     private lateinit var lassoHintPill: TextView
@@ -88,6 +93,8 @@ class AssistOverlayActivity : AppCompatActivity() {
     private var isImeAnimating = false
     private var topInsetPx = 0
     private var navBottomPx = 0
+    private var leftInsetPx = 0
+    private var rightInsetPx = 0
     private var feedAutoScrollPaused = false
     private var lastFeedAutoScrollY = 0
     private var currentImeLiftPx = 0
@@ -132,20 +139,58 @@ class AssistOverlayActivity : AppCompatActivity() {
     private var handedOffToMain: Boolean = false
     private var minimizedToBackground: Boolean = false
     private var isOverlayStreaming: Boolean = false
+    private var awaitingExternalResult: Boolean = false
+    private var pendingCameraFile: File? = null
+    private var backdropBlurJob: Job? = null
 
     private val density get() = resources.displayMetrics.density
     private fun dp(v: Int): Int = (v * density).toInt()
     private fun dpF(v: Float): Float = v * density
 
-    private val pickMediaLauncher = registerForActivityResult(
-        ActivityResultContracts.GetMultipleContents()
-    ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) importPickedUris(uris)
+    private val pickFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri>? ->
+        awaitingExternalResult = false
+        if (!uris.isNullOrEmpty()) importPickedUris(uris)
+    }
+
+    private val mediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        awaitingExternalResult = false
+        if (!isFinishing && !isDestroyed) {
+            openMediaPickerSheet()
+        }
+    }
+
+    private val takePhotoLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { ok: Boolean ->
+        awaitingExternalResult = false
+        val camFile = pendingCameraFile
+        pendingCameraFile = null
+        if (ok && camFile != null) {
+            lifecycleScope.launch {
+                val att = withContext(Dispatchers.IO) {
+                    AttachmentManager.importCameraFile(this@AssistOverlayActivity, camFile)
+                }
+                if (att != null) {
+                    if (pendingAttachments.size >= 6) pendingAttachments.removeAt(0)
+                    pendingAttachments.add(att)
+                    refreshAttachmentsUi()
+                } else {
+                    Toast.makeText(this@AssistOverlayActivity, "Не удалось обработать фото", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            camFile?.delete()
+        }
     }
 
     private val voiceLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
+        awaitingExternalResult = false
         if (res.resultCode == Activity.RESULT_OK) {
             val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
             if (spoken.isNotEmpty()) {
@@ -189,6 +234,8 @@ class AssistOverlayActivity : AppCompatActivity() {
         buildUi()
         setContentView(rootFrame)
         setupSmoothInsets()
+        applyOrientationLayout()
+        refreshLandscapeBackdropAsync()
         val pendingSid = AssistBackgroundManager.getPendingSessionId()
         if (!pendingSid.isNullOrBlank()) {
             restorePendingOverlaySession(pendingSid)
@@ -196,9 +243,28 @@ class AssistOverlayActivity : AppCompatActivity() {
         playEnterAnimation()
     }
 
+    override fun onResume() {
+        super.onResume()
+        awaitingExternalResult = false
+        if (::bottomColumn.isInitialized) {
+            applyOrientationLayout()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::bottomColumn.isInitialized) {
+            applyOrientationLayout()
+            refreshLandscapeBackdropAsync()
+            updateExistingFeedWidthsForOrientation()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        applyOrientationLayout()
+        refreshLandscapeBackdropAsync()
         val pendingSid = AssistBackgroundManager.getPendingSessionId()
         if (!pendingSid.isNullOrBlank()) {
             closeSessionPicker(animate = false)
@@ -427,30 +493,255 @@ class AssistOverlayActivity : AppCompatActivity() {
     private fun playEnterAnimation() {
         bottomColumn.animate().cancel()
         scrimView.animate().cancel()
+        landscapeZoneBlurView.animate().cancel()
         bottomColumn.visibility = View.INVISIBLE
         scrimView.alpha = 0f
+        landscapeZoneBlurView.alpha = 0f
         bottomColumn.post {
             val startY = (bottomColumn.height.takeIf { it > 0 } ?: dp(140)) + dp(56)
             bottomColumn.translationY = startY.toFloat()
             bottomColumn.visibility = View.VISIBLE
+            syncLandscapeBackdropZone()
             edgeGlowView.setVisibleTarget(true)
             scrimView.animate().alpha(1f).setDuration(240L).start()
+            if (isLandscapeMode() && !isLassoActive) {
+                landscapeZoneBlurView.animate().alpha(1f).setDuration(250L).start()
+            }
             bottomColumn.animate()
                 .translationY(-currentImeLiftPx.toFloat())
                 .setDuration(290L)
                 .setInterpolator(DecelerateInterpolator(2.3f))
-                .withEndAction { hasEntered = true }
+                .withEndAction {
+                    hasEntered = true
+                    syncLandscapeBackdropZone()
+                }
                 .start()
+        }
+    }
+
+    private fun isLandscapeMode(): Boolean {
+        val dm = resources.displayMetrics
+        return dm.widthPixels > dm.heightPixels
+    }
+
+    private fun computeLandscapeColumnWidthPx(pos: String): Int {
+        val screenW = resources.displayMetrics.widthPixels
+        val safeW = (screenW - leftInsetPx - rightInsetPx).coerceAtLeast(dp(280))
+        val targetFrac = if (pos == "center") 0.54f else 0.49f
+        val minW = if (pos == "center") dp(356) else dp(332)
+        val maxW = if (pos == "center") dp(500) else dp(460)
+        val upperBound = (safeW - dp(16)).coerceAtLeast(dp(260))
+        return (safeW * targetFrac).toInt().coerceIn(minW.coerceAtMost(upperBound), maxW.coerceAtMost(upperBound))
+    }
+
+    private fun effectiveColumnWidthPx(): Int {
+        if (!isLandscapeMode()) {
+            return (resources.displayMetrics.widthPixels - leftInsetPx - rightInsetPx).coerceAtLeast(dp(280))
+        }
+        return computeLandscapeColumnWidthPx(prefs.assistLandscapePosition)
+    }
+
+    private fun applyOrientationLayout() {
+        val land = isLandscapeMode()
+        val pos = prefs.assistLandscapePosition
+        val lp = (bottomColumn.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
+        )
+        if (land) {
+            val colW = computeLandscapeColumnWidthPx(pos)
+            lp.width = colW
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = Gravity.BOTTOM or when (pos) {
+                "left" -> Gravity.START
+                "center" -> Gravity.CENTER_HORIZONTAL
+                else -> Gravity.END
+            }
+            lp.leftMargin = when (pos) {
+                "left" -> leftInsetPx + dp(6)
+                "center" -> leftInsetPx
+                else -> 0
+            }
+            lp.rightMargin = when (pos) {
+                "right" -> rightInsetPx + dp(6)
+                "center" -> rightInsetPx
+                else -> 0
+            }
+            bottomColumn.setPadding(dp(10), dp(6), dp(10), navBottomPx + dp(8))
+            scrimView.setBackgroundColor(Color.argb(24, 0, 0, 0))
+            landscapeZoneBlurView.visibility = View.VISIBLE
+            landscapeZoneBlurView.alpha = if (hasEntered && !isLassoActive && !isDismissing) 1f else landscapeZoneBlurView.alpha
+        } else {
+            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            lp.gravity = Gravity.BOTTOM
+            lp.leftMargin = leftInsetPx
+            lp.rightMargin = rightInsetPx
+            bottomColumn.setPadding(dp(12), dp(8), dp(12), navBottomPx + dp(12))
+            scrimView.setBackgroundColor(Color.argb(42, 0, 0, 0))
+            landscapeZoneBlurView.visibility = View.GONE
+        }
+        bottomColumn.layoutParams = lp
+        updateChatsChipUi(animateActions = false)
+        updateFeedMaxHeight()
+        bottomColumn.post { syncLandscapeBackdropZone() }
+    }
+
+    private fun syncLandscapeBackdropZone() {
+        if (!::landscapeZoneBlurView.isInitialized || !::bottomColumn.isInitialized) return
+        if (!isLandscapeMode()) return
+        val w = bottomColumn.width
+        val h = bottomColumn.height
+        if (w <= 0 || h <= 0) return
+        val liftShift = -currentImeLiftPx.toFloat()
+        landscapeZoneBlurView.updateZone(
+            pos = prefs.assistLandscapePosition,
+            left = bottomColumn.left.toFloat(),
+            top = bottomColumn.top.toFloat() + liftShift,
+            right = bottomColumn.right.toFloat(),
+            bottom = bottomColumn.bottom.toFloat() + liftShift
+        )
+    }
+
+    private fun refreshLandscapeBackdropAsync() {
+        backdropBlurJob?.cancel()
+        backdropBlurJob = null
+        if (!isLandscapeMode() || !::landscapeZoneBlurView.isInitialized) return
+        backdropBlurJob = lifecycleScope.launch {
+            var bmp = AssistScreenshotHolder.getFresh(maxAgeMs = 120_000L)
+            if (bmp == null && intent.getBooleanExtra(EXTRA_FROM_SESSION, false)) {
+                delay(240L)
+                bmp = AssistScreenshotHolder.getFresh(maxAgeMs = 120_000L)
+            }
+            if (isFinishing || isDestroyed || !isLandscapeMode()) return@launch
+            val matching = bmp?.takeIf { !it.isRecycled && it.width > it.height }
+            if (matching == null) {
+                landscapeZoneBlurView.setBlurredBackdrop(null, isLandscape = true)
+                return@launch
+            }
+            val blurred = withContext(Dispatchers.Default) {
+                buildSoftBlurredBackdrop(matching)
+            }
+            if (!isFinishing && !isDestroyed && isLandscapeMode()) {
+                landscapeZoneBlurView.setBlurredBackdrop(blurred, isLandscape = true)
+            } else {
+                blurred?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }
+    }
+
+    private fun buildSoftBlurredBackdrop(src: Bitmap): Bitmap? {
+        if (src.isRecycled || src.width < 16 || src.height < 16) return null
+        var softSrc: Bitmap? = null
+        var scaled: Bitmap? = null
+        return try {
+            val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.config == Bitmap.Config.HARDWARE) {
+                src.copy(Bitmap.Config.ARGB_8888, false)?.also { softSrc = it } ?: return null
+            } else {
+                src
+            }
+            val targetW = (readable.width / 10).coerceIn(96, 220)
+            val targetH = ((readable.height.toLong() * targetW) / readable.width.coerceAtLeast(1)).toInt().coerceIn(48, 160)
+            val rawScaled = Bitmap.createScaledBitmap(readable, targetW, targetH, true)
+            scaled = rawScaled
+            val work = if (rawScaled.isMutable && rawScaled.config == Bitmap.Config.ARGB_8888) {
+                rawScaled
+            } else {
+                rawScaled.copy(Bitmap.Config.ARGB_8888, true).also {
+                    if (rawScaled !== readable && !rawScaled.isRecycled) rawScaled.recycle()
+                    scaled = it
+                }
+            }
+            boxBlurInPlace(work, radius = 4, passes = 3)
+            scaled = null
+            work
+        } catch (_: Throwable) {
+            scaled?.let { if (it !== src && !it.isRecycled) it.recycle() }
+            null
+        } finally {
+            softSrc?.let { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    private fun boxBlurInPlace(bmp: Bitmap, radius: Int, passes: Int) {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 3 || h < 3 || radius < 1) return
+        val pix = IntArray(w * h)
+        val tmp = IntArray(w * h)
+        bmp.getPixels(pix, 0, w, 0, 0, w, h)
+        val div = radius * 2 + 1
+        repeat(passes) {
+            // Horizontal pass
+            for (y in 0 until h) {
+                val rowOff = y * w
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (i in -radius..radius) {
+                    val c = pix[rowOff + i.coerceIn(0, w - 1)]
+                    rSum += (c ushr 16) and 0xFF
+                    gSum += (c ushr 8) and 0xFF
+                    bSum += c and 0xFF
+                }
+                for (x in 0 until w) {
+                    tmp[rowOff + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                    val outIdx = (x - radius).coerceIn(0, w - 1)
+                    val inIdx = (x + radius + 1).coerceIn(0, w - 1)
+                    val cOut = pix[rowOff + outIdx]
+                    val cIn = pix[rowOff + inIdx]
+                    rSum += ((cIn ushr 16) and 0xFF) - ((cOut ushr 16) and 0xFF)
+                    gSum += ((cIn ushr 8) and 0xFF) - ((cOut ushr 8) and 0xFF)
+                    bSum += (cIn and 0xFF) - (cOut and 0xFF)
+                }
+            }
+            // Vertical pass
+            for (x in 0 until w) {
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (i in -radius..radius) {
+                    val c = tmp[i.coerceIn(0, h - 1) * w + x]
+                    rSum += (c ushr 16) and 0xFF
+                    gSum += (c ushr 8) and 0xFF
+                    bSum += c and 0xFF
+                }
+                for (y in 0 until h) {
+                    pix[y * w + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                    val outY = (y - radius).coerceIn(0, h - 1)
+                    val inY = (y + radius + 1).coerceIn(0, h - 1)
+                    val cOut = tmp[outY * w + x]
+                    val cIn = tmp[inY * w + x]
+                    rSum += ((cIn ushr 16) and 0xFF) - ((cOut ushr 16) and 0xFF)
+                    gSum += ((cIn ushr 8) and 0xFF) - ((cOut ushr 8) and 0xFF)
+                    bSum += (cIn and 0xFF) - (cOut and 0xFF)
+                }
+            }
+        }
+        bmp.setPixels(pix, 0, w, 0, 0, w, h)
+    }
+
+    private fun updateExistingFeedWidthsForOrientation() {
+        if (!::feedList.isInitialized) return
+        val colW = effectiveColumnWidthPx()
+        val userTextMaxW = ((colW * 0.78f).toInt() - dp(26)).coerceAtLeast(dp(120))
+        val aiHeaderMaxW = (colW - dp(96)).coerceAtLeast(dp(110))
+        for (i in 0 until feedList.childCount) {
+            val child = feedList.getChildAt(i)
+            child.findViewWithTag<TextView>("user_bubble_tv")?.maxWidth = userTextMaxW
+            child.findViewWithTag<TextView>("ai_header_tv")?.maxWidth = aiHeaderMaxW
         }
     }
 
     private fun setupSmoothInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            topInsetPx = sys.top
+            topInsetPx = safe.top
             navBottomPx = sys.bottom
-            bottomColumn.setPadding(dp(12), dp(8), dp(12), navBottomPx + dp(12))
+            leftInsetPx = safe.left
+            rightInsetPx = safe.right
+            applyOrientationLayout()
             (lassoHintPill.layoutParams as? FrameLayout.LayoutParams)?.topMargin = topInsetPx + dp(14)
             lassoHintPill.requestLayout()
             if (!isImeAnimating && !isDismissing && hasEntered) {
@@ -458,6 +749,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                 currentImeLiftPx = lift
                 bottomColumn.translationY = -lift.toFloat()
                 updateFeedMaxHeight()
+                syncLandscapeBackdropZone()
             }
             insets
         }
@@ -483,6 +775,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                         bottomColumn.animate().cancel()
                         bottomColumn.translationY = -lift.toFloat()
                         updateFeedMaxHeight()
+                        syncLandscapeBackdropZone()
                     }
                     return insets
                 }
@@ -501,38 +794,47 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private fun computeAvailableContentHeightPx(): Int {
         val screenH = resources.displayMetrics.heightPixels
-        val chipH = if (::topChipRow.isInitialized && topChipRow.height > 0) topChipRow.height else dp(38)
-        val dockH = if (::dockView.isInitialized && dockView.height > 0) dockView.height else dp(56)
+        val land = isLandscapeMode()
+        val chipH = if (::topChipRow.isInitialized && topChipRow.height > 0) topChipRow.height else dp(36)
+        val dockH = if (::dockView.isInitialized && dockView.height > 0) dockView.height else dp(54)
         val attH = if (::attachScroll.isInitialized && attachScroll.visibility == View.VISIBLE) {
             if (attachScroll.height > 0) attachScroll.height + dp(6) else dp(58)
         } else 0
-        val chromeH = chipH + dockH + attH + dp(34)
-        return (screenH - topInsetPx - navBottomPx - currentImeLiftPx - chromeH).coerceAtLeast(dp(170))
+        val chromeH = chipH + dockH + attH + if (land) dp(18) else dp(34)
+        val minAvail = if (land) dp(92) else dp(170)
+        return (screenH - topInsetPx - navBottomPx - currentImeLiftPx - chromeH).coerceAtLeast(minAvail)
     }
 
     private fun computePickerListMaxHeightPx(totalAvail: Int): Int {
         val screenH = resources.displayMetrics.heightPixels
+        val land = isLandscapeMode()
         val hasMessages = ::feedList.isInitialized && feedList.childCount > 0
         val minFeedH = when {
             !hasMessages -> 0
+            land -> if (currentImeLiftPx > 0) dp(56) else dp(76)
             currentImeLiftPx > 0 -> dp(84)
             else -> dp(126)
         }
-        val baseCap = if (hasMessages) {
-            (screenH * 0.22f).toInt().coerceIn(dp(132), dp(215))
-        } else {
-            (screenH * 0.34f).toInt().coerceIn(dp(160), dp(300))
+        val baseCap = when {
+            land -> (totalAvail * 0.62f).toInt().coerceIn(dp(84), dp(190))
+            hasMessages -> (screenH * 0.22f).toInt().coerceIn(dp(132), dp(215))
+            else -> (screenH * 0.34f).toInt().coerceIn(dp(160), dp(300))
         }
         val overhead = dp(48) + (if (::sessionPickerSearchWrap.isInitialized && sessionPickerSearchWrap.visibility == View.VISIBLE) dp(38) else 0)
-        return (totalAvail - minFeedH - overhead).coerceAtLeast(dp(72)).coerceAtMost(baseCap)
+        return (totalAvail - minFeedH - overhead).coerceAtLeast(dp(64)).coerceAtMost(baseCap)
     }
 
     private fun applyFeedMaxHeightForPicker(pickerOccupiedPx: Int, forceRequest: Boolean = false) {
         val screenH = resources.displayMetrics.heightPixels
+        val land = isLandscapeMode()
         val totalAvail = computeAvailableContentHeightPx()
-        val cap = (screenH * 0.74f).toInt()
-        val minFeed = if (currentImeLiftPx > 0) dp(80) else dp(96)
-        val next = (totalAvail - pickerOccupiedPx).coerceIn(minFeed, cap)
+        val cap = if (land) totalAvail.coerceAtLeast(dp(72)) else (screenH * 0.74f).toInt()
+        val minFeed = when {
+            land -> if (currentImeLiftPx > 0) dp(56) else dp(72)
+            currentImeLiftPx > 0 -> dp(80)
+            else -> dp(96)
+        }
+        val next = (totalAvail - pickerOccupiedPx).coerceIn(minFeed.coerceAtMost(cap), cap)
         if (forceRequest || abs(next - feedMaxHeightPx) >= dp(2)) {
             feedMaxHeightPx = next
             feedScroll.requestLayout()
@@ -582,6 +884,16 @@ class AssistOverlayActivity : AppCompatActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
+        landscapeZoneBlurView = LandscapeZoneBlurView(this, pal).apply {
+            visibility = if (isLandscapeMode()) View.VISIBLE else View.GONE
+            alpha = 0f
+            isClickable = false
+            isFocusable = false
+        }
+        rootFrame.addView(landscapeZoneBlurView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
         lassoView = AssistLassoView(this, pal) { rectF -> handleLassoSelection(rectF) }.apply {
             visibility = View.GONE
         }
@@ -627,6 +939,9 @@ class AssistOverlayActivity : AppCompatActivity() {
             )
             isClickable = false
         }
+        bottomColumn.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncLandscapeBackdropZone()
+        }
 
         feedScroll = object : ScrollView(this) {
             private val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -649,7 +964,8 @@ class AssistOverlayActivity : AppCompatActivity() {
                     return
                 }
                 val maxScroll = (child.height + paddingTop + paddingBottom - height).coerceAtLeast(0)
-                val topFrac = (scrollY / dpF(56f)).coerceIn(0f, 1f)
+                val land = isLandscapeMode()
+                val topFrac = (scrollY / if (land) dpF(28f) else dpF(56f)).coerceIn(0f, 1f)
                 val botFrac = ((maxScroll - scrollY) / dpF(28f)).coerceIn(0f, 1f)
                 if (topFrac <= 0.01f && botFrac <= 0.01f) {
                     super.dispatchDraw(canvas)
@@ -658,10 +974,10 @@ class AssistOverlayActivity : AppCompatActivity() {
                 val sy = scrollY.toFloat()
                 val layer = canvas.saveLayer(0f, sy, w, sy + h, null)
                 super.dispatchDraw(canvas)
-                val effTopFade = fadeTopPx.coerceAtMost(h * 0.48f)
-                val effBotFade = fadeBotPx.coerceAtMost(h * 0.14f)
-                val p1 = (effTopFade / h).coerceIn(0.04f, 0.48f)
-                val p2 = ((h - effBotFade) / h).coerceIn(0.84f, 0.99f)
+                val effTopFade = (if (land) dpF(52f) else fadeTopPx).coerceAtMost(h * if (land) 0.24f else 0.48f)
+                val effBotFade = (if (land) dpF(22f) else fadeBotPx).coerceAtMost(h * if (land) 0.12f else 0.14f)
+                val p1 = (effTopFade / h).coerceIn(0.04f, if (land) 0.28f else 0.48f)
+                val p2 = ((h - effBotFade) / h).coerceIn(0.82f, 0.99f)
                 fun topAlphaColor(t: Float): Int {
                     // Плавная S-кривая (smoothstep), чтобы верхняя граница растворялась без ступеньки
                     val eased = t * t * (3f - 2f * t)
@@ -915,8 +1231,11 @@ class AssistOverlayActivity : AppCompatActivity() {
             setOnClickListener {
                 closeSessionPicker(animate = false)
                 setLassoMode(false)
-                try { pickMediaLauncher.launch("*/*") } catch (_: Exception) {
-                    Toast.makeText(this@AssistOverlayActivity, "Не удалось открыть выбор файлов", Toast.LENGTH_SHORT).show()
+                hideKeyboard()
+                if (hasGalleryPermission()) {
+                    openMediaPickerSheet()
+                } else {
+                    requestGalleryPermissionAndOpen()
                 }
             }
         }
@@ -1158,7 +1477,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         val colW = if (::bottomColumn.isInitialized && bottomColumn.width > padH) {
             bottomColumn.width - padH
         } else {
-            (resources.displayMetrics.widthPixels - dp(24)).coerceAtLeast(dp(200))
+            (effectiveColumnWidthPx() - dp(20)).coerceAtLeast(dp(200))
         }
         val overhead = dp(48) + (if (sessionPickerSearchWrap.visibility == View.VISIBLE) dp(38) else 0)
         val hasMessages = ::feedList.isInitialized && feedList.childCount > 0
@@ -1517,9 +1836,9 @@ class AssistOverlayActivity : AppCompatActivity() {
     private fun updateChatsChipUi(animateActions: Boolean) {
         if (!::chatsChipBtn.isInitialized) return
         val hasSession = overlaySessionId != null
-        val screenW = resources.displayMetrics.widthPixels
-        val reserved = if (hasSession) dp(272) else dp(196)
-        chatsChipLabelTv.maxWidth = (screenW - reserved).coerceIn(dp(48), dp(164))
+        val colW = effectiveColumnWidthPx()
+        val reserved = if (hasSession) dp(256) else dp(180)
+        chatsChipLabelTv.maxWidth = (colW - reserved).coerceIn(dp(44), dp(164))
         val label = when {
             isSessionPickerOpen -> "Чаты"
             hasSession && overlaySessionTitle.isNotBlank() -> overlaySessionTitle
@@ -1622,7 +1941,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        val maxW = (resources.displayMetrics.widthPixels * 0.74f).toInt()
+        val maxW = (effectiveColumnWidthPx() * if (isLandscapeMode()) 0.78f else 0.74f).toInt()
         val bubbleBg = GradientDrawable().apply {
             setColor(pal.primary)
             cornerRadii = floatArrayOf(
@@ -1671,6 +1990,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         }
         if (text.isNotBlank()) {
             box.addView(TextView(this).apply {
+                tag = "user_bubble_tv"
                 this.text = text
                 textSize = 14.5f
                 setTextColor(pal.onPrimary)
@@ -1704,7 +2024,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8); marginEnd = dp(26) }
         }
-        val maxHeaderW = (resources.displayMetrics.widthPixels - dp(120)).coerceAtLeast(dp(120))
+        val maxHeaderW = (effectiveColumnWidthPx() - dp(96)).coerceAtLeast(dp(110))
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1714,6 +2034,7 @@ class AssistOverlayActivity : AppCompatActivity() {
             )
         }
         val hTv = TextView(this).apply {
+            tag = "ai_header_tv"
             text = header
             textSize = 12f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -1878,6 +2199,10 @@ class AssistOverlayActivity : AppCompatActivity() {
         lassoIcon.setColorFilter(if (active) pal.onPrimary else pal.onSurface)
         lassoView.animate().cancel()
         lassoHintPill.animate().cancel()
+        if (isLandscapeMode() && ::landscapeZoneBlurView.isInitialized) {
+            landscapeZoneBlurView.animate().cancel()
+            landscapeZoneBlurView.animate().alpha(if (active) 0f else 1f).setDuration(180L).start()
+        }
         if (active) {
             lassoView.resetPath()
             lassoView.alpha = 0f
@@ -1933,14 +2258,112 @@ class AssistOverlayActivity : AppCompatActivity() {
         }
     }
 
+    private fun hasGalleryPermission(): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            }
+            else -> {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+    }
+
+    private fun isPartialGalleryAccess(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        val full = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+        val partial = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+        return !full && partial
+    }
+
+    private fun requestGalleryPermissionAndOpen() {
+        val perms = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES
+            )
+            else -> arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            )
+        }
+        awaitingExternalResult = true
+        try {
+            mediaPermissionLauncher.launch(perms)
+        } catch (_: Exception) {
+            awaitingExternalResult = false
+            openMediaPickerSheet()
+        }
+    }
+
+    private fun openMediaPickerSheet() {
+        val remaining = (6 - pendingAttachments.size).coerceAtLeast(0)
+        MediaPickerSheet.show(
+            activity = this,
+            pal = pal,
+            hasGalleryAccess = hasGalleryPermission(),
+            maxSelectable = remaining,
+            isPartialAccess = isPartialGalleryAccess(),
+            onRequestGalleryPermission = { requestGalleryPermissionAndOpen() },
+            onPickFiles = {
+                awaitingExternalResult = true
+                try {
+                    pickFilesLauncher.launch(arrayOf("*/*"))
+                } catch (_: Exception) {
+                    awaitingExternalResult = false
+                    Toast.makeText(this, "Не удалось открыть выбор файлов", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onTakePhoto = {
+                try {
+                    val (uri, file) = AttachmentManager.createTempCameraTarget(this)
+                    pendingCameraFile = file
+                    awaitingExternalResult = true
+                    takePhotoLauncher.launch(uri)
+                } catch (_: Exception) {
+                    awaitingExternalResult = false
+                    pendingCameraFile = null
+                    Toast.makeText(this, "Камера недоступна на устройстве", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDone = { uris ->
+                if (uris.isNotEmpty()) importPickedUris(uris)
+            }
+        )
+    }
+
     private fun importPickedUris(uris: List<Uri>) {
         lifecycleScope.launch {
+            var added = 0
+            var failed = 0
             for (u in uris) {
-                if (pendingAttachments.size >= 6) break
+                if (pendingAttachments.size >= 6) {
+                    failed++
+                    continue
+                }
                 val att = withContext(Dispatchers.IO) { AttachmentManager.importFromUri(this@AssistOverlayActivity, u) }
-                if (att != null) pendingAttachments.add(att)
+                if (att != null) {
+                    pendingAttachments.add(att)
+                    added++
+                } else {
+                    failed++
+                }
             }
             refreshAttachmentsUi()
+            if (failed > 0 && added == 0) {
+                val msg = if (pendingAttachments.size >= 6) {
+                    "Максимум 6 вложений на сообщение"
+                } else {
+                    "Не удалось прикрепить файл (слишком большой или недоступен)"
+                }
+                Toast.makeText(this@AssistOverlayActivity, msg, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -1949,6 +2372,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         if (pendingAttachments.isEmpty()) {
             attachScroll.visibility = View.GONE
             updateSendState()
+            updateFeedMaxHeight()
             return
         }
         attachScroll.visibility = View.VISIBLE
@@ -2018,6 +2442,7 @@ class AssistOverlayActivity : AppCompatActivity() {
             attachRow.addView(wrap)
         }
         updateSendState()
+        updateFeedMaxHeight()
     }
 
     private fun launchVoiceInput() {
@@ -2027,8 +2452,10 @@ class AssistOverlayActivity : AppCompatActivity() {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "Говори, Niobi слушает...")
             }
+            awaitingExternalResult = true
             voiceLauncher.launch(intent)
         } catch (_: Exception) {
+            awaitingExternalResult = false
             Toast.makeText(this, "Голосовой ввод недоступен на устройстве", Toast.LENGTH_SHORT).show()
         }
     }
@@ -2236,7 +2663,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         ChatHistoryStore.appendUserMessage(this, sid, goal, atts)
         AssistContextHolder.setPendingTaskSessionId(sid)
 
-        val fadeList = listOf(scrimView, feedScroll, topChipRow, attachScroll)
+        val fadeList = listOf(scrimView, landscapeZoneBlurView, feedScroll, topChipRow, attachScroll)
         AssistMorphAnimator.morphDockToControlPanel(
             ctx = this, pal = pal, rootFrame = rootFrame, fadeViews = fadeList,
             dockView = dockView, lassoBtn = lassoBtn, clipBtn = clipBtn, micBtn = micBtn, sendBtn = sendBtn
@@ -2301,6 +2728,8 @@ class AssistOverlayActivity : AppCompatActivity() {
         if (isLassoActive) setLassoMode(false)
         edgeGlowView.setVisibleTarget(false)
         scrimView.animate().alpha(0f).setDuration(240L).start()
+        landscapeZoneBlurView.animate().cancel()
+        landscapeZoneBlurView.animate().alpha(0f).setDuration(220L).start()
         val endY = (bottomColumn.height.takeIf { it > 0 } ?: dp(220)) + dp(64)
         bottomColumn.animate()
             .translationY(endY.toFloat())
@@ -2326,6 +2755,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         super.onStop()
         val sid = overlaySessionId
         if (!isChangingConfigurations &&
+            !awaitingExternalResult &&
             !isFinishing &&
             !isDismissing &&
             !handedOffToMain &&
@@ -2353,6 +2783,9 @@ class AssistOverlayActivity : AppCompatActivity() {
         pickerHeightAnimator = null
         feedScroll.animate().cancel()
         clearPickerDotAnimators()
+        backdropBlurJob?.cancel()
+        backdropBlurJob = null
+        if (::landscapeZoneBlurView.isInitialized) landscapeZoneBlurView.release()
         activeChatJob?.cancel()
         activeReveal?.cancel()
         val sid = overlaySessionId
@@ -2362,5 +2795,223 @@ class AssistOverlayActivity : AppCompatActivity() {
             AssistBackgroundManager.enterBackgroundWaiting(applicationContext, sid)
         }
         super.onDestroy()
+    }
+
+    /**
+     * Мягкая подложка-размытие под колонкой в альбомной ориентации:
+     * прогрессивно растворяется по открытым краям зоны (S-кривая smoothstep) без жёсткой рамки.
+     */
+    private class LandscapeZoneBlurView(
+        ctx: Context,
+        private val pal: ExpressivePalette
+    ) : View(ctx) {
+        private val d = resources.displayMetrics.density
+        private fun dpF(v: Float): Float = v * d
+
+        private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val veilPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        private val zoneRect = RectF()
+        private val dstScreenRect = RectF()
+
+        private var positionMode: String = "right"
+        private var colLeftPx: Float = 0f
+        private var colTopPx: Float = 0f
+        private var colRightPx: Float = 0f
+        private var colBottomPx: Float = 0f
+
+        private var blurredBackdrop: Bitmap? = null
+        private var backdropLandscape: Boolean = true
+
+        fun updateZone(pos: String, left: Float, top: Float, right: Float, bottom: Float) {
+            if (positionMode == pos &&
+                abs(colLeftPx - left) < 0.5f &&
+                abs(colTopPx - top) < 0.5f &&
+                abs(colRightPx - right) < 0.5f &&
+                abs(colBottomPx - bottom) < 0.5f
+            ) return
+            positionMode = pos
+            colLeftPx = left
+            colTopPx = top
+            colRightPx = right
+            colBottomPx = bottom
+            invalidate()
+        }
+
+        fun setBlurredBackdrop(bmp: Bitmap?, isLandscape: Boolean) {
+            val prev = blurredBackdrop
+            blurredBackdrop = bmp
+            backdropLandscape = isLandscape
+            if (prev != null && prev !== bmp && !prev.isRecycled) {
+                prev.recycle()
+            }
+            invalidate()
+        }
+
+        fun release() {
+            val prev = blurredBackdrop
+            blurredBackdrop = null
+            if (prev != null && !prev.isRecycled) {
+                prev.recycle()
+            }
+        }
+
+        private fun maskColor(t: Float): Int {
+            val eased = t * t * (3f - 2f * t)
+            return Color.argb((eased * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f || colRightPx <= colLeftPx || colBottomPx <= colTopPx) return
+
+            val featherSide = dpF(62f)
+            val featherTop = dpF(54f)
+            val zLeft = when (positionMode) {
+                "left" -> 0f
+                "center" -> (colLeftPx - featherSide).coerceAtLeast(0f)
+                else -> (colLeftPx - featherSide).coerceAtLeast(0f)
+            }
+            val zRight = when (positionMode) {
+                "right" -> w
+                "center" -> (colRightPx + featherSide).coerceAtMost(w)
+                else -> (colRightPx + featherSide).coerceAtMost(w)
+            }
+            val needTopFade = colTopPx > dpF(20f)
+            val zTop = if (needTopFade) (colTopPx - featherTop).coerceAtLeast(0f) else 0f
+            val zBottom = h
+            val zw = zRight - zLeft
+            val zh = zBottom - zTop
+            if (zw < 4f || zh < 4f) return
+
+            zoneRect.set(zLeft, zTop, zRight, zBottom)
+            val layer = canvas.saveLayer(zoneRect, null)
+
+            val bmp = blurredBackdrop?.takeIf { !it.isRecycled && backdropLandscape == (width > height) }
+            if (bmp != null) {
+                dstScreenRect.set(0f, 0f, w, h)
+                canvas.drawBitmap(bmp, null, dstScreenRect, bmpPaint)
+            }
+            val veilAlpha = if (bmp != null) 96 else 156
+            veilPaint.color = Color.argb(veilAlpha, Color.red(pal.bgSurface), Color.green(pal.bgSurface), Color.blue(pal.bgSurface))
+            canvas.drawRect(zoneRect, veilPaint)
+
+            // 1. Горизонтальное прогрессивное растворение по открытым краям зоны
+            when (positionMode) {
+                "left" -> {
+                    val fadeLen = (featherSide + dpF(14f)).coerceAtMost(zw * 0.92f)
+                    val p = (1f - fadeLen / zw).coerceIn(0.04f, 0.95f)
+                    val span = 1f - p
+                    maskPaint.shader = LinearGradient(
+                        zLeft, zTop, zRight, zTop,
+                        intArrayOf(
+                            Color.WHITE,
+                            Color.WHITE,
+                            maskColor(0.75f),
+                            maskColor(0.50f),
+                            maskColor(0.25f),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(
+                            0f,
+                            p,
+                            p + span * 0.25f,
+                            p + span * 0.50f,
+                            p + span * 0.75f,
+                            1f
+                        ),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                "center" -> {
+                    val fadeLen = (featherSide + dpF(10f)).coerceAtMost(zw * 0.44f)
+                    val pL = (fadeLen / zw).coerceIn(0.05f, 0.44f)
+                    val pR = 1f - pL
+                    maskPaint.shader = LinearGradient(
+                        zLeft, zTop, zRight, zTop,
+                        intArrayOf(
+                            Color.TRANSPARENT,
+                            maskColor(0.33f),
+                            maskColor(0.66f),
+                            Color.WHITE,
+                            Color.WHITE,
+                            maskColor(0.66f),
+                            maskColor(0.33f),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(
+                            0f,
+                            pL * 0.33f,
+                            pL * 0.66f,
+                            pL,
+                            pR,
+                            pR + pL * 0.34f,
+                            pR + pL * 0.67f,
+                            1f
+                        ),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                else -> {
+                    val fadeLen = (featherSide + dpF(14f)).coerceAtMost(zw * 0.92f)
+                    val p = (fadeLen / zw).coerceIn(0.05f, 0.96f)
+                    maskPaint.shader = LinearGradient(
+                        zLeft, zTop, zRight, zTop,
+                        intArrayOf(
+                            Color.TRANSPARENT,
+                            maskColor(0.25f),
+                            maskColor(0.50f),
+                            maskColor(0.75f),
+                            Color.WHITE,
+                            Color.WHITE
+                        ),
+                        floatArrayOf(
+                            0f,
+                            p * 0.25f,
+                            p * 0.50f,
+                            p * 0.75f,
+                            p,
+                            1f
+                        ),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+            }
+            canvas.drawRect(zoneRect, maskPaint)
+            maskPaint.shader = null
+
+            // 2. Верхнее прогрессивное растворение (перемножается с боковым -> мягкий угол без рамки)
+            if (needTopFade) {
+                val topLen = (featherTop + dpF(16f)).coerceAtMost(zh * 0.92f)
+                val pT = (topLen / zh).coerceIn(0.05f, 0.96f)
+                maskPaint.shader = LinearGradient(
+                    zLeft, zTop, zLeft, zBottom,
+                    intArrayOf(
+                        Color.TRANSPARENT,
+                        maskColor(0.25f),
+                        maskColor(0.50f),
+                        maskColor(0.75f),
+                        Color.WHITE,
+                        Color.WHITE
+                    ),
+                    floatArrayOf(
+                        0f,
+                        pT * 0.25f,
+                        pT * 0.50f,
+                        pT * 0.75f,
+                        pT,
+                        1f
+                    ),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(zoneRect, maskPaint)
+                maskPaint.shader = null
+            }
+
+            canvas.restoreToCount(layer)
+        }
     }
 }

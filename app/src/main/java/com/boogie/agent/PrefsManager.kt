@@ -487,6 +487,17 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean("amoled_black_bg", false)
         set(value) = prefs.edit().putBoolean("amoled_black_bg", value).apply()
 
+    var assistLandscapePosition: String
+        get() = prefs.getString("assist_landscape_position", "right")
+            ?.takeIf { it == "left" || it == "center" || it == "right" } ?: "right"
+        set(value) {
+            val clean = when (value) {
+                "left", "center", "right" -> value
+                else -> "right"
+            }
+            prefs.edit().putString("assist_landscape_position", clean).apply()
+        }
+
     var assistCometEnabled: Boolean
         get() = prefs.getBoolean("assist_comet_enabled", true)
         set(value) = prefs.edit().putBoolean("assist_comet_enabled", value).apply()

@@ -145,6 +145,7 @@ object BackupManager {
                 }
                 put("themePresetId", prefs.themePresetId)
                 put("amoledBlackBg", prefs.amoledBlackBg)
+                put("assistLandscapePosition", prefs.assistLandscapePosition)
                 put("assistCometEnabled", prefs.assistCometEnabled)
                 put("assistCometClockwise", prefs.assistCometClockwise)
                 put("assistCometSpeedMode", prefs.assistCometSpeedMode)
@@ -605,6 +606,10 @@ object BackupManager {
                 }
                 if (s.has("amoledBlackBg")) {
                     prefs.amoledBlackBg = s.optBoolean("amoledBlackBg", prefs.amoledBlackBg)
+                }
+                val alp = s.optString("assistLandscapePosition", "").trim()
+                if (alp == "left" || alp == "center" || alp == "right") {
+                    prefs.assistLandscapePosition = alp
                 }
                 if (s.has("assistCometEnabled")) {
                     prefs.assistCometEnabled = s.optBoolean("assistCometEnabled", prefs.assistCometEnabled)

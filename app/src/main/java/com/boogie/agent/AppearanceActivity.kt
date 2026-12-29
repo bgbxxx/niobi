@@ -79,7 +79,7 @@ class AppearanceActivity : AppCompatActivity() {
             letterSpacing = -0.02f
         })
         titleCol.addView(TextView(this).apply {
-            text = "Цвета, AMOLED, эффекты и комета"
+            text = "Цвета, AMOLED, оверлей и комета"
             textSize = 12f
             setTextColor(pal.primary)
         })
@@ -215,6 +215,39 @@ class AppearanceActivity : AppCompatActivity() {
         agentFxGroup.addView(visualEffectsSwitch)
         Md3eStyle.applySegmentedGroup(agentFxGroup, pal.surfaceContainer, density)
         content.addView(agentFxGroup)
+
+        // 2.5. Положение цифрового помощника в альбомной ориентации
+        content.addView(Md3eStyle.makeSectionHeader(this, "Цифровой помощник", pal))
+        content.addView(makeCaption("Положение в альбомной ориентации", topDp = 2, bottomDp = 5))
+        val landscapePosDescTv = makeCaption("", topDp = 5, bottomDp = 8)
+        fun updateLandscapePosDesc(pos: String) {
+            landscapePosDescTv.text = when (pos) {
+                "left" -> "Колонка помощника прижимается к левому краю с мягким размытием по краям — правая часть экрана остаётся свободной."
+                "center" -> "Компактная колонка по центру экрана с мягким размытием по обоим краям."
+                else -> "Колонка помощника прижимается к правому краю с мягким размытием по краям — левая часть экрана остаётся свободной."
+            }
+        }
+        val landscapePosGroup = Md3eConnectedGroup(this, pal, fillWidth = true, buttonHeightDp = 42, textSizeSp = 13f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setItems(
+                listOf(
+                    Md3eConnectedGroup.SegmentItem("left", "Слева"),
+                    Md3eConnectedGroup.SegmentItem("center", "По центру"),
+                    Md3eConnectedGroup.SegmentItem("right", "Справа")
+                ),
+                initialSelectedId = prefs.assistLandscapePosition
+            )
+            onItemSelected = { id, _ ->
+                prefs.assistLandscapePosition = id
+                updateLandscapePosDesc(id)
+            }
+        }
+        updateLandscapePosDesc(prefs.assistLandscapePosition)
+        content.addView(landscapePosGroup)
+        content.addView(landscapePosDescTv)
 
         // 3. Комета фонового размышления Niobi
         content.addView(Md3eStyle.makeSectionHeader(this, "Комета фонового размышления", pal))
