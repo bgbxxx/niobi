@@ -131,6 +131,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var chipsRowRef: LinearLayout
     private lateinit var controlBarRef: View
     private lateinit var inputDockRef: View
+    private lateinit var voiceController: Md3eVoiceInputController
     private lateinit var attachmentsPreviewScroll: HorizontalScrollView
     private lateinit var attachmentsPreviewRow: LinearLayout
     private val pendingAttachments = mutableListOf<ChatAttachment>()
@@ -180,6 +181,12 @@ class MainActivity : AppCompatActivity() {
                 ?.firstOrNull()?.trim().orEmpty()
             if (spoken.isNotEmpty()) appendDictatedText(spoken)
         }
+    }
+
+    private val recordAudioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        if (::voiceController.isInitialized) voiceController.onRecordPermissionResult(granted)
     }
 
     private val pickFilesLauncher = registerForActivityResult(
@@ -593,6 +600,8 @@ class MainActivity : AppCompatActivity() {
         val inputDock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setPadding(dp(2), dp(2), dp(2), dp(2))
             background = null
         }
@@ -628,17 +637,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val micIconIv = ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.ic_mic)
+            setColorFilter(pal.onSurfaceVariant)
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+        }
         val micBtn = LinearLayout(this).apply {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
             contentDescription = "Голосовой ввод"
-            applySpringTouch(this)
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_mic)
-                setColorFilter(pal.onSurfaceVariant)
-                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
-            })
-            setOnClickListener { launchVoiceDictation() }
+            addView(micIconIv)
         }
 
         val attachBtn = LinearLayout(this).apply {
@@ -722,9 +730,22 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {}
         })
 
+        val inputSlot = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            minimumHeight = dp(40)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        goalInput.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_VERTICAL
+        )
+        inputSlot.addView(goalInput)
+
         inputDock.addView(modeToggleBtn)
         inputDock.addView(attachBtn)
-        inputDock.addView(goalInput)
+        inputDock.addView(inputSlot)
         inputDock.addView(micBtn)
         inputDock.addView(runBtn)
         inputDockRef = inputDock
@@ -741,6 +762,26 @@ class MainActivity : AppCompatActivity() {
         mainLayer.addView(bottomBlurView)
         mainLayer.addView(topOverlay)
         mainLayer.addView(bottomOverlay)
+
+        voiceController = Md3eVoiceInputController(
+            activity = this,
+            pal = pal,
+            overlayHost = mainLayer,
+            inputSlot = inputSlot,
+            editText = goalInput,
+            micBtn = micBtn,
+            micIcon = micIconIv,
+            onRequestRecordPermission = {
+                try {
+                    recordAudioPermLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                } catch (_: Exception) {}
+            },
+            onFallbackSystemVoice = { launchVoiceDictation() },
+            onBeforeStartRecording = {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(goalInput.windowToken, 0)
+            }
+        )
 
         // Оверлей фокуса при коротком тапе на сообщение
         focusOverlay = FrameLayout(this).apply {
@@ -1056,7 +1097,9 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
         if (intent?.getBooleanExtra(EXTRA_LAUNCH_VOICE, false) == true) {
             intent.removeExtra(EXTRA_LAUNCH_VOICE)
-            window.decorView.post { launchVoiceDictation() }
+            window.decorView.post {
+                if (::voiceController.isInitialized) voiceController.startLocked() else launchVoiceDictation()
+            }
         } else if (!prefs.hasSeenOnboarding) {
             window.decorView.post {
                 startActivity(Intent(this, OnboardingActivity::class.java))
@@ -1737,7 +1780,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (intent.getBooleanExtra(EXTRA_LAUNCH_VOICE, false)) {
             intent.removeExtra(EXTRA_LAUNCH_VOICE)
-            window.decorView.post { launchVoiceDictation() }
+            window.decorView.post {
+                if (::voiceController.isInitialized) voiceController.startLocked() else launchVoiceDictation()
+            }
         }
     }
 
@@ -1749,6 +1794,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         focusBlurAnimator?.cancel()
         focusBlurAnimator = null
+        if (::voiceController.isInitialized) voiceController.release()
         activeTypewriter?.cancel()
         // Отцепляемся от UI, не убивая фоновый стрим в ChatStreamHub (чтобы он дошёл и прислал уведомление)
         detachHubStream(resetStreamingUi = false)

@@ -81,6 +81,8 @@ class AssistOverlayActivity : AppCompatActivity() {
     private lateinit var lassoIcon: ImageView
     private lateinit var clipBtn: FrameLayout
     private lateinit var micBtn: FrameLayout
+    private lateinit var micIcon: ImageView
+    private lateinit var voiceController: Md3eVoiceInputController
     private lateinit var inputEt: EditText
     private lateinit var sendBtn: FrameLayout
     private lateinit var sendIcon: ImageView
@@ -185,6 +187,13 @@ class AssistOverlayActivity : AppCompatActivity() {
         } else {
             camFile?.delete()
         }
+    }
+
+    private val recordAudioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        awaitingExternalResult = false
+        if (::voiceController.isInitialized) voiceController.onRecordPermissionResult(granted)
     }
 
     private val voiceLauncher = registerForActivityResult(
@@ -307,6 +316,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         ChatNotificationManager.clearActiveAssistSession()
         isDismissing = false
         hasEntered = false
+        if (::voiceController.isInitialized) voiceController.cancelIfActive(restoreBaseText = false)
         closeSessionPicker(animate = false)
         if (isLassoActive) setLassoMode(false)
         pendingAttachments.clear()
@@ -616,6 +626,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     }
 
     private fun refreshLandscapeBackdropAsync() {
+        if (::voiceController.isInitialized) voiceController.release()
         backdropBlurJob?.cancel()
         backdropBlurJob = null
         if (!::landscapeZoneBlurView.isInitialized) return
@@ -1229,6 +1240,8 @@ class AssistOverlayActivity : AppCompatActivity() {
         dockView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             isClickable = true
             setPadding(dp(6), dp(6), dp(6), dp(6))
             background = GradientDrawable().apply {
@@ -1296,15 +1309,15 @@ class AssistOverlayActivity : AppCompatActivity() {
             }
         }
 
+        micIcon = ImageView(this@AssistOverlayActivity).apply {
+            setImageResource(R.drawable.ic_mic)
+            setColorFilter(pal.onSurfaceVariant)
+            layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
+        }
         micBtn = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginStart = dp(2) }
             contentDescription = "Голосовой ввод"
-            addView(ImageView(this@AssistOverlayActivity).apply {
-                setImageResource(R.drawable.ic_mic)
-                setColorFilter(pal.onSurfaceVariant)
-                layoutParams = FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER)
-            })
-            setOnClickListener { launchVoiceInput() }
+            addView(micIcon)
         }
 
         sendIcon = ImageView(this).apply {
@@ -1322,13 +1335,50 @@ class AssistOverlayActivity : AppCompatActivity() {
             }
         }
 
+        val inputSlot = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            minimumHeight = dp(40)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        inputEt.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_VERTICAL
+        )
+        inputSlot.addView(inputEt)
+
         dockView.addView(lassoBtn)
         dockView.addView(clipBtn)
-        dockView.addView(inputEt)
+        dockView.addView(inputSlot)
         dockView.addView(micBtn)
         dockView.addView(sendBtn)
         bottomColumn.addView(dockView)
         rootFrame.addView(bottomColumn)
+
+        voiceController = Md3eVoiceInputController(
+            activity = this,
+            pal = pal,
+            overlayHost = rootFrame,
+            inputSlot = inputSlot,
+            editText = inputEt,
+            micBtn = micBtn,
+            micIcon = micIcon,
+            onRequestRecordPermission = {
+                awaitingExternalResult = true
+                try {
+                    recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } catch (_: Exception) {
+                    awaitingExternalResult = false
+                }
+            },
+            onFallbackSystemVoice = { launchVoiceInput() },
+            onBeforeStartRecording = {
+                closeSessionPicker(animate = false)
+                if (isLassoActive) setLassoMode(false)
+                hideKeyboard()
+            }
+        )
 
         updateModeChip()
         updateSendState()
@@ -1611,6 +1661,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private fun openSessionPicker() {
         if (isDismissing) return
+        if (::voiceController.isInitialized) voiceController.stopAndCommit(animate = true)
         if (isLassoActive) setLassoMode(false)
         hideKeyboard()
         isSessionPickerOpen = true
@@ -2194,6 +2245,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     }
 
     private fun toggleLassoMode() {
+        if (::voiceController.isInitialized) voiceController.stopAndCommit(animate = true)
         if (isSessionPickerOpen) closeSessionPicker(animate = false)
         if (isLassoActive) { setLassoMode(false); return }
         hideKeyboard()
@@ -2497,6 +2549,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     }
 
     private fun submitInput() {
+        if (::voiceController.isInitialized) voiceController.stopAndCommit(animate = false)
         val rawText = inputEt.text?.toString()?.trim().orEmpty()
         val atts = pendingAttachments.toList()
         if (rawText.isEmpty() && atts.isEmpty()) return
@@ -2740,6 +2793,7 @@ class AssistOverlayActivity : AppCompatActivity() {
     private fun dismissSmoothly(keepStreamAlive: Boolean = false, afterDismiss: (() -> Unit)? = null) {
         if (isDismissing) return
         isDismissing = true
+        if (::voiceController.isInitialized) voiceController.cancelIfActive(restoreBaseText = false)
         val sid = overlaySessionId
         val streamRunningNow = !sid.isNullOrBlank() && ChatStreamHub.isRunning(sid)
         handedOffToMain = keepStreamAlive
@@ -2782,6 +2836,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (::voiceController.isInitialized && voiceController.isActive) { voiceController.stopAndCommit(animate = true); return }
         if (isLassoActive) { setLassoMode(false); return }
         if (isSessionPickerOpen) { closeSessionPicker(animate = true); return }
         dismissSmoothly()
