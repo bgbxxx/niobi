@@ -728,6 +728,21 @@ q: если w=1 — полный осмысленный поисковый за�
                             shouldRetry = true
                             return@executeCancellable null
                         }
+                        val isGeo400 = low.contains("location") || low.contains("country") || low.contains("api key")
+                        if (code == 400 && cand.provider.protocol == ApiProtocol.GEMINI && !isGeo400) {
+                            if (useGeminiThinkingOff && !retriedNoThinking) {
+                                routerNoThinkingModels.add(cand.model)
+                                retriedNoThinking = true
+                                shouldRetry = true
+                                return@executeCancellable null
+                            }
+                            if (useGeminiJsonMime && !retriedNoMime) {
+                                routerNoMimeModels.add(cand.model)
+                                retriedNoMime = true
+                                shouldRetry = true
+                                return@executeCancellable null
+                            }
+                        }
                         val errMsg = summarizeErrorBody(bodyStr)
                         if (code == 404 || (code == 429 && low.contains("limit: 0"))) {
                             val blockMs = if (code == 404) GeminiApiClient.NOT_FOUND_COOLDOWN_MS else GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS

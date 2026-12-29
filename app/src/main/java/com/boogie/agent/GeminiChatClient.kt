@@ -481,7 +481,12 @@ object GeminiChatClient {
 
         // Проактивный поиск в 1 проход для внешних провайдеров И для Gemini, когда google_search на кулдауне
         val geminiSearchCooling = primaryProv == AiProvider.GEMINI && isGeminiGoogleSearchCoolingDown(prefs)
-        val shouldProactiveSearch = (primaryProv != AiProvider.GEMINI || geminiSearchCooling) &&
+        val hasPriorTurns = history.any { it.role != "user" }
+        val isHeuristicRoute = routePlan.source.contains("heuristic", ignoreCase = true) ||
+            routePlan.source.startsWith("local_")
+        val allowHeuristicProactive = !(hasPriorTurns && isHeuristicRoute)
+        val shouldProactiveSearch = allowHeuristicProactive &&
+            (primaryProv != AiProvider.GEMINI || geminiSearchCooling) &&
             (attachments.isEmpty() || routePlan.needSearch) &&
             !SELF_TOPIC_REGEX.containsMatchIn(cleanUserQuestion) &&
             (routePlan.needSearch || (cleanUserQuestion.length in 5..220 && PROACTIVE_WEB_REGEX.containsMatchIn(cleanUserQuestion)))
