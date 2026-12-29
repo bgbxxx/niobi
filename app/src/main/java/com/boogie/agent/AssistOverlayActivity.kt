@@ -504,7 +504,7 @@ class AssistOverlayActivity : AppCompatActivity() {
             syncLandscapeBackdropZone()
             edgeGlowView.setVisibleTarget(true)
             scrimView.animate().alpha(1f).setDuration(240L).start()
-            if (isLandscapeMode() && !isLassoActive) {
+            if (!isLassoActive) {
                 landscapeZoneBlurView.animate().alpha(1f).setDuration(250L).start()
             }
             bottomColumn.animate()
@@ -577,8 +577,9 @@ class AssistOverlayActivity : AppCompatActivity() {
             lp.leftMargin = leftInsetPx
             lp.rightMargin = rightInsetPx
             bottomColumn.setPadding(dp(12), dp(8), dp(12), navBottomPx + dp(12))
-            scrimView.setBackgroundColor(Color.argb(42, 0, 0, 0))
-            landscapeZoneBlurView.visibility = View.GONE
+            scrimView.setBackgroundColor(Color.argb(24, 0, 0, 0))
+            landscapeZoneBlurView.visibility = View.VISIBLE
+            landscapeZoneBlurView.alpha = if (hasEntered && !isLassoActive && !isDismissing) 1f else landscapeZoneBlurView.alpha
         }
         bottomColumn.layoutParams = lp
         updateChatsChipUi(animateActions = false)
@@ -588,13 +589,13 @@ class AssistOverlayActivity : AppCompatActivity() {
 
     private fun syncLandscapeBackdropZone() {
         if (!::landscapeZoneBlurView.isInitialized || !::bottomColumn.isInitialized) return
-        if (!isLandscapeMode()) return
         val w = bottomColumn.width
         val h = bottomColumn.height
         if (w <= 0 || h <= 0) return
         val liftShift = -currentImeLiftPx.toFloat()
+        val mode = if (isLandscapeMode()) prefs.assistLandscapePosition else "full"
         landscapeZoneBlurView.updateZone(
-            pos = prefs.assistLandscapePosition,
+            pos = mode,
             left = bottomColumn.left.toFloat(),
             top = bottomColumn.top.toFloat() + liftShift,
             right = bottomColumn.right.toFloat(),
@@ -605,24 +606,28 @@ class AssistOverlayActivity : AppCompatActivity() {
     private fun refreshLandscapeBackdropAsync() {
         backdropBlurJob?.cancel()
         backdropBlurJob = null
-        if (!isLandscapeMode() || !::landscapeZoneBlurView.isInitialized) return
+        if (!::landscapeZoneBlurView.isInitialized) return
+        val wantLandscape = isLandscapeMode()
         backdropBlurJob = lifecycleScope.launch {
             var bmp = AssistScreenshotHolder.getFresh(maxAgeMs = 120_000L)
             if (bmp == null && intent.getBooleanExtra(EXTRA_FROM_SESSION, false)) {
-                delay(240L)
-                bmp = AssistScreenshotHolder.getFresh(maxAgeMs = 120_000L)
+                repeat(3) {
+                    if (bmp != null) return@repeat
+                    delay(160L)
+                    bmp = AssistScreenshotHolder.getFresh(maxAgeMs = 120_000L)
+                }
             }
-            if (isFinishing || isDestroyed || !isLandscapeMode()) return@launch
-            val matching = bmp?.takeIf { !it.isRecycled && it.width > it.height }
+            if (isFinishing || isDestroyed || isLandscapeMode() != wantLandscape) return@launch
+            val matching = bmp?.takeIf { !it.isRecycled && (it.width > it.height) == wantLandscape }
             if (matching == null) {
-                landscapeZoneBlurView.setBlurredBackdrop(null, isLandscape = true)
+                landscapeZoneBlurView.setBlurredBackdrop(null, isLandscape = wantLandscape)
                 return@launch
             }
             val blurred = withContext(Dispatchers.Default) {
                 buildSoftBlurredBackdrop(matching)
             }
-            if (!isFinishing && !isDestroyed && isLandscapeMode()) {
-                landscapeZoneBlurView.setBlurredBackdrop(blurred, isLandscape = true)
+            if (!isFinishing && !isDestroyed && isLandscapeMode() == wantLandscape) {
+                landscapeZoneBlurView.setBlurredBackdrop(blurred, isLandscape = wantLandscape)
             } else {
                 blurred?.let { if (!it.isRecycled) it.recycle() }
             }
@@ -639,8 +644,10 @@ class AssistOverlayActivity : AppCompatActivity() {
             } else {
                 src
             }
-            val targetW = (readable.width / 10).coerceIn(96, 220)
-            val targetH = ((readable.height.toLong() * targetW) / readable.width.coerceAtLeast(1)).toInt().coerceIn(48, 160)
+            val maxSide = maxOf(readable.width, readable.height).coerceAtLeast(1)
+            val scale = (220f / maxSide).coerceAtMost(0.12f)
+            val targetW = (readable.width * scale).toInt().coerceIn(64, 220)
+            val targetH = (readable.height * scale).toInt().coerceIn(64, 220)
             val rawScaled = Bitmap.createScaledBitmap(readable, targetW, targetH, true)
             scaled = rawScaled
             val work = if (rawScaled.isMutable && rawScaled.config == Bitmap.Config.ARGB_8888) {
@@ -885,7 +892,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         ))
 
         landscapeZoneBlurView = LandscapeZoneBlurView(this, pal).apply {
-            visibility = if (isLandscapeMode()) View.VISIBLE else View.GONE
+            visibility = View.VISIBLE
             alpha = 0f
             isClickable = false
             isFocusable = false
@@ -2199,7 +2206,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         lassoIcon.setColorFilter(if (active) pal.onPrimary else pal.onSurface)
         lassoView.animate().cancel()
         lassoHintPill.animate().cancel()
-        if (isLandscapeMode() && ::landscapeZoneBlurView.isInitialized) {
+        if (::landscapeZoneBlurView.isInitialized) {
             landscapeZoneBlurView.animate().cancel()
             landscapeZoneBlurView.animate().alpha(if (active) 0f else 1f).setDuration(180L).start()
         }
@@ -2868,19 +2875,20 @@ class AssistOverlayActivity : AppCompatActivity() {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f || colRightPx <= colLeftPx || colBottomPx <= colTopPx) return
 
+            val isFullWidth = positionMode == "full"
             val featherSide = dpF(62f)
-            val featherTop = dpF(54f)
+            val featherTop = if (isFullWidth) dpF(78f) else dpF(54f)
             val zLeft = when (positionMode) {
-                "left" -> 0f
+                "full", "left" -> 0f
                 "center" -> (colLeftPx - featherSide).coerceAtLeast(0f)
                 else -> (colLeftPx - featherSide).coerceAtLeast(0f)
             }
             val zRight = when (positionMode) {
-                "right" -> w
+                "full", "right" -> w
                 "center" -> (colRightPx + featherSide).coerceAtMost(w)
                 else -> (colRightPx + featherSide).coerceAtMost(w)
             }
-            val needTopFade = colTopPx > dpF(20f)
+            val needTopFade = colTopPx > dpF(16f)
             val zTop = if (needTopFade) (colTopPx - featherTop).coerceAtLeast(0f) else 0f
             val zBottom = h
             val zw = zRight - zLeft
@@ -2899,8 +2907,9 @@ class AssistOverlayActivity : AppCompatActivity() {
             veilPaint.color = Color.argb(veilAlpha, Color.red(pal.bgSurface), Color.green(pal.bgSurface), Color.blue(pal.bgSurface))
             canvas.drawRect(zoneRect, veilPaint)
 
-            // 1. Горизонтальное прогрессивное растворение по открытым краям зоны
-            when (positionMode) {
+            // 1. Горизонтальное прогрессивное растворение по открытым краям зоны (только для колонки в ландшафте)
+            if (!isFullWidth) {
+                when (positionMode) {
                 "left" -> {
                     val fadeLen = (featherSide + dpF(14f)).coerceAtMost(zw * 0.92f)
                     val p = (1f - fadeLen / zw).coerceIn(0.04f, 0.95f)
@@ -2980,8 +2989,9 @@ class AssistOverlayActivity : AppCompatActivity() {
                     )
                 }
             }
-            canvas.drawRect(zoneRect, maskPaint)
-            maskPaint.shader = null
+                canvas.drawRect(zoneRect, maskPaint)
+                maskPaint.shader = null
+            }
 
             // 2. Верхнее прогрессивное растворение (перемножается с боковым -> мягкий угол без рамки)
             if (needTopFade) {

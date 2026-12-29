@@ -10,7 +10,7 @@ fun getVersionBase(): String {
     val prop = (project.findProperty("NIOBI_VERSION_BASE") as? String)?.trim().orEmpty()
     if (prop.isNotEmpty()) return prop
     val env = System.getenv("NIOBI_VERSION_BASE")?.trim().orEmpty()
-    return env.ifEmpty { "2.3" }
+    return env.ifEmpty { "2.4" }
 }
 
 fun getBuildNumber(): String {
