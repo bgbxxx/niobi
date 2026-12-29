@@ -973,7 +973,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         }
 
         feedScroll = object : ScrollView(this) {
-            private val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            private val fadePaint = Paint().apply {
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             }
             private val fadeTopPx = dpF(195f)
@@ -994,8 +994,8 @@ class AssistOverlayActivity : AppCompatActivity() {
                 }
                 val maxScroll = (child.height + paddingTop + paddingBottom - height).coerceAtLeast(0)
                 val land = isLandscapeMode()
-                val topFrac = (scrollY / if (land) dpF(44f) else dpF(56f)).coerceIn(0f, 1f)
-                val botFrac = ((maxScroll - scrollY) / dpF(44f)).coerceIn(0f, 1f)
+                val topFrac = (scrollY / dpF(18f)).coerceIn(0f, 1f)
+                val botFrac = ((maxScroll - scrollY) / dpF(14f)).coerceIn(0f, 1f)
                 if (topFrac <= 0.01f && botFrac <= 0.01f) {
                     super.dispatchDraw(canvas)
                     return
@@ -1004,17 +1004,19 @@ class AssistOverlayActivity : AppCompatActivity() {
                 val layer = canvas.saveLayer(0f, sy, w, sy + h, null)
                 super.dispatchDraw(canvas)
                 val effTopFade = (if (land) dpF(88f) else fadeTopPx).coerceAtMost(h * if (land) 0.34f else 0.48f)
-                val effBotFade = (if (land) dpF(48f) else dpF(54f)).coerceAtMost(h * if (land) 0.22f else 0.18f)
+                val effBotFade = (if (land) dpF(52f) else dpF(68f)).coerceAtMost(h * if (land) 0.24f else 0.20f)
                 val p1 = (effTopFade / h).coerceIn(0.04f, if (land) 0.34f else 0.48f)
-                val p2 = ((h - effBotFade) / h).coerceIn(if (land) 0.74f else 0.78f, 0.96f)
+                val p2 = ((h - effBotFade) / h).coerceIn(if (land) 0.72f else 0.76f, 0.95f)
                 val bSpan = (1f - p2).coerceAtLeast(0.02f)
                 fun smoothAlphaColor(t: Float, strength: Float): Int {
                     val eased = t * t * (3f - 2f * t)
                     val a = ((1f - strength) + strength * eased).coerceIn(0f, 1f)
                     return Color.argb((a * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 }
+                val gTop = sy + 2f
+                val gBot = (sy + h - 2f).coerceAtLeast(gTop + 2f)
                 fadePaint.shader = LinearGradient(
-                    0f, sy, 0f, sy + h,
+                    0f, gTop, 0f, gBot,
                     intArrayOf(
                         smoothAlphaColor(0f, topFrac),
                         smoothAlphaColor(0.16f, topFrac),
@@ -1041,7 +1043,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     ),
                     Shader.TileMode.CLAMP
                 )
-                canvas.drawRect(0f, sy, w, sy + h, fadePaint)
+                canvas.drawRect(-1f, sy - 1f, w + 1f, sy + h + 1f, fadePaint)
                 fadePaint.shader = null
                 canvas.restoreToCount(layer)
             }
@@ -2844,7 +2846,7 @@ class AssistOverlayActivity : AppCompatActivity() {
 
         private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val veilPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val maskPaint = Paint().apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
         }
         private val zoneRect = RectF()
@@ -2905,18 +2907,22 @@ class AssistOverlayActivity : AppCompatActivity() {
             val isFullWidth = positionMode == "full"
             val featherSide = dpF(62f)
             val featherTop = if (isFullWidth) dpF(78f) else dpF(54f)
-            val zLeft = when (positionMode) {
-                "full", "left" -> 0f
-                "center" -> (colLeftPx - featherSide).coerceAtLeast(0f)
-                else -> (colLeftPx - featherSide).coerceAtLeast(0f)
-            }
-            val zRight = when (positionMode) {
-                "full", "right" -> w
-                "center" -> (colRightPx + featherSide).coerceAtMost(w)
-                else -> (colRightPx + featherSide).coerceAtMost(w)
-            }
+            val zLeft = floor(
+                when (positionMode) {
+                    "full", "left" -> 0f
+                    "center" -> (colLeftPx - featherSide).coerceAtLeast(0f)
+                    else -> (colLeftPx - featherSide).coerceAtLeast(0f)
+                }
+            )
+            val zRight = ceil(
+                when (positionMode) {
+                    "full", "right" -> w
+                    "center" -> (colRightPx + featherSide).coerceAtMost(w)
+                    else -> (colRightPx + featherSide).coerceAtMost(w)
+                }
+            ).coerceAtMost(w)
             val needTopFade = !isFullWidth || colTopPx > dpF(12f)
-            val zTop = if (needTopFade) (colTopPx - featherTop).coerceAtLeast(0f) else 0f
+            val zTop = if (needTopFade) floor((colTopPx - featherTop).coerceAtLeast(0f)) else 0f
             val zBottom = h
             val zw = zRight - zLeft
             val zh = zBottom - zTop
@@ -2936,13 +2942,15 @@ class AssistOverlayActivity : AppCompatActivity() {
 
             // 1. Горизонтальное прогрессивное растворение по открытым краям зоны (только для колонки в ландшафте)
             if (!isFullWidth) {
+                val gxLeft = if (positionMode == "left") zLeft else (zLeft + 2f).coerceAtMost(zRight - 2f)
+                val gxRight = if (positionMode == "right") zRight else (zRight - 2f).coerceAtLeast(gxLeft + 2f)
                 when (positionMode) {
                 "left" -> {
                     val fadeLen = (featherSide + dpF(14f)).coerceAtMost(zw * 0.92f)
                     val p = (1f - fadeLen / zw).coerceIn(0.04f, 0.95f)
                     val span = 1f - p
                     maskPaint.shader = LinearGradient(
-                        zLeft, zTop, zRight, zTop,
+                        gxLeft, zTop, gxRight, zTop,
                         intArrayOf(
                             Color.WHITE,
                             Color.WHITE,
@@ -2967,7 +2975,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     val pL = (fadeLen / zw).coerceIn(0.05f, 0.44f)
                     val pR = 1f - pL
                     maskPaint.shader = LinearGradient(
-                        zLeft, zTop, zRight, zTop,
+                        gxLeft, zTop, gxRight, zTop,
                         intArrayOf(
                             Color.TRANSPARENT,
                             maskColor(0.33f),
@@ -2995,7 +3003,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     val fadeLen = (featherSide + dpF(14f)).coerceAtMost(zw * 0.92f)
                     val p = (fadeLen / zw).coerceIn(0.05f, 0.96f)
                     maskPaint.shader = LinearGradient(
-                        zLeft, zTop, zRight, zTop,
+                        gxLeft, zTop, gxRight, zTop,
                         intArrayOf(
                             Color.TRANSPARENT,
                             maskColor(0.25f),
@@ -3016,7 +3024,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     )
                 }
             }
-                canvas.drawRect(zoneRect, maskPaint)
+                canvas.drawRect(zLeft - 1f, zTop - 1f, zRight + 1f, zBottom + 1f, maskPaint)
                 maskPaint.shader = null
             }
 
@@ -3029,8 +3037,9 @@ class AssistOverlayActivity : AppCompatActivity() {
                 }
                 val topLen = rawTopLen.coerceAtMost(zh * if (!isFullWidth) 0.45f else 0.92f)
                 val pT = (topLen / zh).coerceIn(0.05f, 0.96f)
+                val gyTop = (zTop + 2f).coerceAtMost(zBottom - 2f)
                 maskPaint.shader = LinearGradient(
-                    zLeft, zTop, zLeft, zBottom,
+                    zLeft, gyTop, zLeft, zBottom,
                     intArrayOf(
                         Color.TRANSPARENT,
                         maskColor(0.25f),
@@ -3049,7 +3058,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                     ),
                     Shader.TileMode.CLAMP
                 )
-                canvas.drawRect(zoneRect, maskPaint)
+                canvas.drawRect(zLeft - 1f, zTop - 1f, zRight + 1f, zBottom + 1f, maskPaint)
                 maskPaint.shader = null
             }
 
