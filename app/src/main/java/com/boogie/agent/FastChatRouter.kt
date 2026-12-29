@@ -111,7 +111,7 @@ object FastChatRouter {
 t: f=простой вопрос/болтовня/перевод/короткий ответ; b=средний вопрос/объяснение/письмо; s=сложный код/алгоритмы/математика/физика/глубокий анализ.
 k: 0=без размышлений; 1=краткое обдумывание; 2=глубокие пошаговые размышления.
 w: 1 если нужны актуальные факты из интернета (новости, погода, курсы, цены, свежие версии/релизы, расписание, текущие события), иначе 0.
-q: если w=1 — короткий поисковый запрос СТРОГО из слов и аббревиатур пользователя БЕЗ додумывания (НЕ добавляй от себя слова вроде «игра», «фильм», «книга», «программа», если их нет в вопросе), иначе "".
+q: если w=1 — полный осмысленный поисковый запрос (3-8 слов) по сути вопроса и контекста, СТРОГО без обрывков и выдуманных категорий (НЕ добавляй от себя слова вроде «игра», «фильм», «книга», «программа», если их нет в вопросе/контексте), иначе "".
     """.trimIndent()
 
     private val TRIVIAL_CHAT_REGEX = Regex(
@@ -135,6 +135,14 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
         """(нарисуй|сгенерируй\s+(?:картин|изображ|фото|арт|баннер)|создай\s+файл|отредактируй\s+(?:фото|картин|файл)|\[\[)""",
         RegexOption.IGNORE_CASE
     )
+
+    private fun trimToWordBoundary(text: String, maxChars: Int): String {
+        val clean = text.replace('\n', ' ').replace('\r', ' ').replace(Regex("""\s+"""), " ").trim()
+        if (clean.length <= maxChars) return clean
+        val slice = clean.substring(0, maxChars)
+        val cut = slice.lastIndexOf(' ')
+        return if (cut >= (maxChars * 0.6f).toInt()) slice.substring(0, cut).trimEnd(',', '.', ';', ':', '-', '—') else slice
+    }
 
     fun cancelActiveRouterRequests() {
         try {
@@ -540,10 +548,12 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
         }
 
         val userMsg = buildString {
-            val prevUser = recentHistory.lastOrNull { it.role == "user" }?.body?.trim()?.take(110).orEmpty()
-            val prevBot = recentHistory.lastOrNull { it.role != "user" }?.body?.trim()?.take(110).orEmpty()
-            if (cleanQ.length < 75 && (prevUser.isNotEmpty() || prevBot.isNotEmpty())) {
-                appendLine("Контекст: U=${prevUser.replace("\n", " ")} | A=${prevBot.replace("\n", " ")}")
+            val prevUserRaw = recentHistory.lastOrNull { it.role == "user" }?.body?.trim().orEmpty()
+            val prevBotRaw = recentHistory.lastOrNull { it.role != "user" }?.body?.trim().orEmpty()
+            val prevUser = trimToWordBoundary(prevUserRaw, 180)
+            val prevBot = trimToWordBoundary(prevBotRaw, 280)
+            if (cleanQ.length < 90 && (prevUser.isNotEmpty() || prevBot.isNotEmpty())) {
+                appendLine("Контекст: U=$prevUser | A=$prevBot")
             }
             append("Запрос: ")
             append(cleanQ.take(360))
@@ -624,7 +634,7 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                     val url = GeminiKeyValidator.buildGenerateUrl(cand.model, apiKey, stream = false)
                     val genCfg = JSONObject().apply {
                         put("temperature", 0.0)
-                        put("maxOutputTokens", 96)
+                        put("maxOutputTokens", 160)
                         if (useGeminiJsonMime) {
                             put("responseMimeType", "application/json")
                         }
@@ -652,7 +662,7 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                         put("stream", false)
                         if (!isReasonModel) {
                             put("temperature", 0.0)
-                            put("max_tokens", 96)
+                            put("max_tokens", 160)
                         } else {
                             // Reasoning-моделям (gpt-oss / qwen3) нужен запас токенов, иначе content будет пустым
                             put("max_tokens", 320)
@@ -680,7 +690,7 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                 ApiProtocol.ANTHROPIC -> {
                     val body = JSONObject().apply {
                         put("model", cand.model)
-                        put("max_tokens", 96)
+                        put("max_tokens", 160)
                         put("temperature", 0.0)
                         put("system", ROUTER_SYS_PROMPT)
                         put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", userMessage)))
@@ -722,6 +732,14 @@ q: если w=1 — короткий поисковый запрос СТРОГ�
                         if (code == 404 || (code == 429 && low.contains("limit: 0"))) {
                             val blockMs = if (code == 404) GeminiApiClient.NOT_FOUND_COOLDOWN_MS else GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
                             GeminiApiClient.markModelBlocked(modelSlot, blockMs)
+                            if (code == 429 && cand.provider == AiProvider.GEMINI) {
+                                val sib = if (cand.model.endsWith("-customtools", ignoreCase = true)) {
+                                    cand.model.dropLast("-customtools".length)
+                                } else {
+                                    "${cand.model}-customtools"
+                                }
+                                GeminiApiClient.markModelBlocked("gemini|$sib", blockMs)
+                            }
                         } else if (code == 503 || code == 500 || code == 502 || code == 504) {
                             markRouterCooldown(modelSlot, ROUTER_SERVER_COOLDOWN_MS, escalate = true)
                         } else if (code == 429) {

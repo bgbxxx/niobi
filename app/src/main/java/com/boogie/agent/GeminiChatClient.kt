@@ -718,7 +718,7 @@ object GeminiChatClient {
             )
             if (useSearch) {
                 appendLine("У тебя подключён поиск Google (google_search): используй его, чтобы проверять факты, дискографии, новости и любые детали, в которых не уверен на 100%. Никогда не выдумывай несуществующие названия или факты.")
-            } else {
+            } else if (!allowClientWebSearch) {
                 appendLine("Доступа к поиску в интернете сейчас нет. Если не уверен в фактах, названиях треков, датах или новостях — честно скажи об этом и ни в коем случае не выдумывай их.")
                 appendLine("Если пользователь спрашивает актуальные данные из интернета (погоду, курс, новости, расписание), которых ты не знаешь без поиска — честно скажи, что в чате сейчас нет доступа в сеть, и добавь в конце [[SWITCH_TO_AGENT: понятная задача посмотреть это в браузере или приложении]].")
             }
@@ -749,10 +749,15 @@ object GeminiChatClient {
             appendLine("- НИКОГДА не пиши, что ты не умеешь или не можешь генерировать изображения — у тебя есть встроенный генератор через маркер [[GEN_IMAGE: ...]]. Напиши 1 короткую фразу и добавь маркер.")
             if (!useSearch && allowClientWebSearch) {
                 appendLine("ПОИСК В ИНТЕРНЕТЕ:")
-                appendLine("- У тебя ЕСТЬ встроенный поиск в интернете. Если вопрос касается актуальных событий, новостей, цен, курсов, погоды, свежих дат/релизов или фактов, в которых ты не уверен — верни ТОЛЬКО маркер:")
+                appendLine("- У тебя ЕСТЬ встроенный поиск в интернете. Если действительно нужны свежие факты, новости, цены, курсы, погода, свежие релизы или детали, в которых ты не уверен — верни ТОЛЬКО одну строку без какого-либо другого текста:")
                 appendLine("[[WEB_SEARCH: короткий точный поисковый запрос]]")
+                appendLine("- ВАЖНО: НИКОГДА не совмещай полноценный ответ и маркер [[WEB_SEARCH: ...]] в одном сообщении и не дописывай маркер после вопросов вроде «хочешь, поищу?». Либо сразу дай готовый ответ БЕЗ маркера, либо выведи ТОЛЬКО маркер [[WEB_SEARCH: ...]].")
+                appendLine("- Не вызывай [[WEB_SEARCH: ...]] ради базовых школьных, математических и общеизвестных тем, которые ты уверенно знаешь сам.")
                 appendLine("- НИКОГДА не пиши, что у тебя нет доступа в интернет, и не предлагай переключаться в Агента ради поиска информации в сети — просто используй [[WEB_SEARCH: ...]].")
             }
+            appendLine("ПРОВЕРКА ОТВЕТОВ И ФОКУС НА ВЛОЖЕНИЯХ:")
+            appendLine("- Если пользователь называет свой ответ или спрашивает «ответ X?» / «верно ли X?» — сначала выполни расчёт шаг за шагом и ТОЛЬКО в самом конце скажи, прав пользователь или нет. НИКОГДА не начинай ответ с «да», «нет», «неверно» или «почти» до завершения расчёта.")
+            appendLine("- Если к сообщению приложено изображение (фото или вырезанный фрагмент экрана), главный фокус строго на этом изображении — игнорируй посторонние заголовки и элементы из фонового текста экрана.")
             appendLine("ТОН ОБЩЕНИЯ:")
             appendLine("- Общайся прямо, по делу и без морализаторства, нотаций, нравоучений и лишних оговорок.")
             appendLine("- Спокойно воспринимай неформальную речь, сленг, мат и чёрный юмор в обычном разговоре; не читай лекции о тоне или формулировках пользователя.")
@@ -1368,13 +1373,24 @@ object GeminiChatClient {
                                 if (code == 429 && errBody.contains("limit: 0", ignoreCase = true)) {
                                     lastError = "HTTP 429 ($effModel): FreeTier limit: 0"
                                     log("[CHAT-FALLBACK] У $effModel квота limit: 0 — скрываю модель на 6 ч")
-                                    modelOverloadedUntilMs[model] = System.currentTimeMillis() + GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
+                                    val blockUntil = System.currentTimeMillis() + GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
+                                    modelOverloadedUntilMs[model] = blockUntil
                                     GeminiApiClient.markModelBlocked("gemini|$model", GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS)
+                                    val sib = if (model.endsWith("-customtools", ignoreCase = true)) {
+                                        model.dropLast("-customtools".length)
+                                    } else {
+                                        "$model-customtools"
+                                    }
+                                    modelOverloadedUntilMs[sib] = blockUntil
+                                    GeminiApiClient.markModelBlocked("gemini|$sib", GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS)
                                     modelZeroLimit = true
                                     return@use
                                 }
                                 if (attemptSearch && (code == 400 || code == 403 || code == 429)) {
-                                    val canFastHandOffToWebSearch = wantSearch
+                                    val hasRecentHistoryImage = attachments.isEmpty() &&
+                                        pTrim.length <= 42 &&
+                                        recent.takeLast(4).any { m -> m.attachments.any { a -> a.isImage } }
+                                    val canFastHandOffToWebSearch = wantSearch && !hasRecentHistoryImage
                                     if (code == 400) {
                                         modelAllowsSearch = false
                                         searchFailedThisRequest = true
@@ -1786,6 +1802,13 @@ object GeminiChatClient {
                                                         if (cErrBody.contains("limit: 0", ignoreCase = true)) {
                                                             modelOverloadedUntilMs[tryModel] = nowErr + GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
                                                             GeminiApiClient.markModelBlocked("gemini|$tryModel", GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS)
+                                                            val sib = if (tryModel.endsWith("-customtools", ignoreCase = true)) {
+                                                                tryModel.dropLast("-customtools".length)
+                                                            } else {
+                                                                "$tryModel-customtools"
+                                                            }
+                                                            modelOverloadedUntilMs[sib] = nowErr + GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS
+                                                            GeminiApiClient.markModelBlocked("gemini|$sib", GeminiApiClient.ZERO_LIMIT_COOLDOWN_MS)
                                                             contFailedModels.add(tryModel)
                                                             contFailedBuckets.add(classifyModelBucket(tryModel))
                                                             contTries = (contTries - 1).coerceAtLeast(0)
