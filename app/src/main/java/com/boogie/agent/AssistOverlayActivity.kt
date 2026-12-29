@@ -582,6 +582,18 @@ class AssistOverlayActivity : AppCompatActivity() {
             landscapeZoneBlurView.alpha = if (hasEntered && !isLassoActive && !isDismissing) 1f else landscapeZoneBlurView.alpha
         }
         bottomColumn.layoutParams = lp
+        if (::feedScroll.isInitialized) {
+            (feedScroll.layoutParams as? LinearLayout.LayoutParams)?.let { flp ->
+                val targetBm = if (land) dp(4) else dp(6)
+                if (flp.bottomMargin != targetBm) {
+                    flp.bottomMargin = targetBm
+                    feedScroll.layoutParams = flp
+                }
+            }
+        }
+        if (::feedList.isInitialized) {
+            feedList.setPadding(dp(2), if (land) dp(8) else dp(14), dp(2), if (land) dp(10) else dp(14))
+        }
         updateChatsChipUi(animateActions = false)
         updateFeedMaxHeight()
         bottomColumn.post { syncLandscapeBackdropZone() }
@@ -732,10 +744,20 @@ class AssistOverlayActivity : AppCompatActivity() {
         val colW = effectiveColumnWidthPx()
         val userTextMaxW = ((colW * 0.78f).toInt() - dp(26)).coerceAtLeast(dp(120))
         val aiHeaderMaxW = (colW - dp(96)).coerceAtLeast(dp(110))
+        val aiEndMargin = if (isLandscapeMode()) dp(8) else dp(26)
         for (i in 0 until feedList.childCount) {
             val child = feedList.getChildAt(i)
             child.findViewWithTag<TextView>("user_bubble_tv")?.maxWidth = userTextMaxW
-            child.findViewWithTag<TextView>("ai_header_tv")?.maxWidth = aiHeaderMaxW
+            val aiHeader = child.findViewWithTag<TextView>("ai_header_tv")
+            if (aiHeader != null) {
+                aiHeader.maxWidth = aiHeaderMaxW
+                (child.layoutParams as? LinearLayout.LayoutParams)?.let { clp ->
+                    if (clp.marginEnd != aiEndMargin) {
+                        clp.marginEnd = aiEndMargin
+                        child.layoutParams = clp
+                    }
+                }
+            }
         }
     }
 
@@ -807,7 +829,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         val attH = if (::attachScroll.isInitialized && attachScroll.visibility == View.VISIBLE) {
             if (attachScroll.height > 0) attachScroll.height + dp(6) else dp(58)
         } else 0
-        val chromeH = chipH + dockH + attH + if (land) dp(18) else dp(34)
+        val chromeH = chipH + dockH + attH + if (land) dp(38) else dp(36)
         val minAvail = if (land) dp(92) else dp(170)
         return (screenH - topInsetPx - navBottomPx - currentImeLiftPx - chromeH).coerceAtLeast(minAvail)
     }
@@ -972,8 +994,8 @@ class AssistOverlayActivity : AppCompatActivity() {
                 }
                 val maxScroll = (child.height + paddingTop + paddingBottom - height).coerceAtLeast(0)
                 val land = isLandscapeMode()
-                val topFrac = (scrollY / if (land) dpF(28f) else dpF(56f)).coerceIn(0f, 1f)
-                val botFrac = ((maxScroll - scrollY) / dpF(28f)).coerceIn(0f, 1f)
+                val topFrac = (scrollY / if (land) dpF(44f) else dpF(56f)).coerceIn(0f, 1f)
+                val botFrac = ((maxScroll - scrollY) / dpF(44f)).coerceIn(0f, 1f)
                 if (topFrac <= 0.01f && botFrac <= 0.01f) {
                     super.dispatchDraw(canvas)
                     return
@@ -981,35 +1003,40 @@ class AssistOverlayActivity : AppCompatActivity() {
                 val sy = scrollY.toFloat()
                 val layer = canvas.saveLayer(0f, sy, w, sy + h, null)
                 super.dispatchDraw(canvas)
-                val effTopFade = (if (land) dpF(52f) else fadeTopPx).coerceAtMost(h * if (land) 0.24f else 0.48f)
-                val effBotFade = (if (land) dpF(22f) else fadeBotPx).coerceAtMost(h * if (land) 0.12f else 0.14f)
-                val p1 = (effTopFade / h).coerceIn(0.04f, if (land) 0.28f else 0.48f)
-                val p2 = ((h - effBotFade) / h).coerceIn(0.82f, 0.99f)
-                fun topAlphaColor(t: Float): Int {
-                    // Плавная S-кривая (smoothstep), чтобы верхняя граница растворялась без ступеньки
+                val effTopFade = (if (land) dpF(88f) else fadeTopPx).coerceAtMost(h * if (land) 0.34f else 0.48f)
+                val effBotFade = (if (land) dpF(48f) else dpF(54f)).coerceAtMost(h * if (land) 0.22f else 0.18f)
+                val p1 = (effTopFade / h).coerceIn(0.04f, if (land) 0.34f else 0.48f)
+                val p2 = ((h - effBotFade) / h).coerceIn(if (land) 0.74f else 0.78f, 0.96f)
+                val bSpan = (1f - p2).coerceAtLeast(0.02f)
+                fun smoothAlphaColor(t: Float, strength: Float): Int {
                     val eased = t * t * (3f - 2f * t)
-                    val a = ((1f - topFrac) + topFrac * eased).coerceIn(0f, 1f)
+                    val a = ((1f - strength) + strength * eased).coerceIn(0f, 1f)
                     return Color.argb((a * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 }
-                val cBot = Color.argb(((1f - botFrac) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 fadePaint.shader = LinearGradient(
                     0f, sy, 0f, sy + h,
                     intArrayOf(
-                        topAlphaColor(0f),
-                        topAlphaColor(0.25f),
-                        topAlphaColor(0.55f),
-                        topAlphaColor(0.82f),
+                        smoothAlphaColor(0f, topFrac),
+                        smoothAlphaColor(0.16f, topFrac),
+                        smoothAlphaColor(0.45f, topFrac),
+                        smoothAlphaColor(0.78f, topFrac),
                         Color.WHITE,
                         Color.WHITE,
-                        cBot
+                        smoothAlphaColor(0.78f, botFrac),
+                        smoothAlphaColor(0.45f, botFrac),
+                        smoothAlphaColor(0.16f, botFrac),
+                        smoothAlphaColor(0f, botFrac)
                     ),
                     floatArrayOf(
                         0f,
-                        p1 * 0.28f,
-                        p1 * 0.56f,
-                        p1 * 0.82f,
+                        p1 * 0.22f,
+                        p1 * 0.48f,
+                        p1 * 0.76f,
                         p1,
                         p2,
+                        p2 + bSpan * 0.24f,
+                        p2 + bSpan * 0.52f,
+                        p2 + bSpan * 0.78f,
                         1f
                     ),
                     Shader.TileMode.CLAMP
@@ -2029,7 +2056,7 @@ class AssistOverlayActivity : AppCompatActivity() {
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8); marginEnd = dp(26) }
+            ).apply { bottomMargin = dp(8); marginEnd = if (isLandscapeMode()) dp(8) else dp(26) }
         }
         val maxHeaderW = (effectiveColumnWidthPx() - dp(96)).coerceAtLeast(dp(110))
         val headerRow = LinearLayout(this).apply {
@@ -2888,7 +2915,7 @@ class AssistOverlayActivity : AppCompatActivity() {
                 "center" -> (colRightPx + featherSide).coerceAtMost(w)
                 else -> (colRightPx + featherSide).coerceAtMost(w)
             }
-            val needTopFade = colTopPx > dpF(16f)
+            val needTopFade = !isFullWidth || colTopPx > dpF(12f)
             val zTop = if (needTopFade) (colTopPx - featherTop).coerceAtLeast(0f) else 0f
             val zBottom = h
             val zw = zRight - zLeft
@@ -2995,7 +3022,12 @@ class AssistOverlayActivity : AppCompatActivity() {
 
             // 2. Верхнее прогрессивное растворение (перемножается с боковым -> мягкий угол без рамки)
             if (needTopFade) {
-                val topLen = (featherTop + dpF(16f)).coerceAtMost(zh * 0.92f)
+                val rawTopLen = if (!isFullWidth && colTopPx < featherTop) {
+                    (colTopPx + dpF(26f)).coerceAtLeast(dpF(38f))
+                } else {
+                    featherTop + dpF(16f)
+                }
+                val topLen = rawTopLen.coerceAtMost(zh * if (!isFullWidth) 0.45f else 0.92f)
                 val pT = (topLen / zh).coerceIn(0.05f, 0.96f)
                 maskPaint.shader = LinearGradient(
                     zLeft, zTop, zLeft, zBottom,
