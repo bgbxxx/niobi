@@ -20,6 +20,9 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -34,8 +37,9 @@ class OnboardingActivity : AppCompatActivity() {
     private lateinit var backBtn: TextView
     private lateinit var nextBtn: TextView
 
-    private val totalPages = 5
+    private val totalPages = 6
     private var currentPage = 0
+    private var voiceStateJob: Job? = null
 
     private var touchSlop = 0
     private var swipeStartX = 0f
@@ -288,6 +292,12 @@ class OnboardingActivity : AppCompatActivity() {
         outState.putInt("state_current_page", currentPage)
     }
 
+    override fun onDestroy() {
+        voiceStateJob?.cancel()
+        voiceStateJob = null
+        super.onDestroy()
+    }
+
     override fun onResume() {
         super.onResume()
         if (currentPage == 2 || currentPage == 3) {
@@ -337,6 +347,8 @@ class OnboardingActivity : AppCompatActivity() {
         nextBtn.text = if (currentPage == totalPages - 1) "Начать работу" else "Далее"
         dotsIndicator.setSelectedIndex(currentPage, animate = animate)
 
+        voiceStateJob?.cancel()
+        voiceStateJob = null
         val nextView = buildPageScroll(currentPage)
         if (animate && slideHost.childCount > 0) {
             val prevViews = (0 until slideHost.childCount).map { slideHost.getChildAt(it) }
@@ -384,6 +396,7 @@ class OnboardingActivity : AppCompatActivity() {
             1 -> populateSlideChatAndMedia(body)
             2 -> populateSlideKeysAndMemory(body)
             3 -> populateSlidePermissions(body)
+            4 -> populateSlideVoiceModel(body)
             else -> populateSlideOverlayAndTips(body)
         }
         scroll.addView(body)
@@ -739,11 +752,230 @@ class OnboardingActivity : AppCompatActivity() {
         parent.addView(permGroup)
     }
 
-    private fun populateSlideOverlayAndTips(parent: LinearLayout) {
+    private fun populateSlideVoiceModel(parent: LinearLayout) {
         addHeroHeader(
             parent,
             R.drawable.ic_mic,
-            "Пульт, эффекты и голос",
+            "Офлайн-голос (TinyASR)",
+            "Локальная нейросеть для диктовки прямо на смартфоне — без интернета, быстрее и точнее системного ввода."
+        )
+
+        val density = resources.displayMetrics.density
+
+        val dlCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable().apply {
+                setColor(pal.surfaceContainer)
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), pal.outlineVariant)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val titleTv = TextView(this).apply {
+            text = "Модель en-ru-uk + Silero VAD"
+            textSize = 14.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onSurface)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val badgeTv = TextView(this).apply {
+            text = "~34 МБ"
+            textSize = 11.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onSecondaryContainer)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(pal.secondaryContainer)
+                cornerRadius = dp(12).toFloat()
+            }
+        }
+        headerRow.addView(titleTv)
+        headerRow.addView(badgeTv)
+
+        val statusTv = TextView(this).apply {
+            text = "Скачивается один раз и сохраняется после обновлений."
+            textSize = 13f
+            setLineSpacing(dp(2).toFloat(), 1.06f)
+            setTextColor(pal.onSurfaceVariant)
+            setPadding(0, 0, 0, dp(10))
+        }
+
+        val progressView = Md3eWavyProgressView(this, pal).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(16)
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        val actionBtn = TextView(this).apply {
+            text = "Установить модель (~34 МБ)"
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onPrimary)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(11), dp(16), dp(11))
+            background = Md3eStyle.connectedHorizontalDrawable(pal.primary, 0, 1, density)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            Md3eStyle.applySpringPress(this, 0.96f)
+        }
+
+        dlCard.addView(headerRow)
+        dlCard.addView(statusTv)
+        dlCard.addView(progressView)
+        dlCard.addView(actionBtn)
+        parent.addView(dlCard)
+
+        val langGroup = Md3eConnectedGroup(this, pal, fillWidth = true, buttonHeightDp = 38, textSizeSp = 12.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+            setItems(
+                listOf(
+                    Md3eConnectedGroup.SegmentItem("ru", "Русский (ru)"),
+                    Md3eConnectedGroup.SegmentItem("en", "English (en)")
+                ),
+                initialSelectedId = prefs.tinyAsrLanguage
+            )
+            onItemSelected = { id, _ -> prefs.tinyAsrLanguage = id }
+        }
+        parent.addView(langGroup)
+
+        parent.addView(
+            makeFeatureGroup(
+                listOf(
+                    Triple(
+                        "Зачем",
+                        "Офлайн и с пунктуацией",
+                        "Модель сама расставляет знаки препинания и не отправляет аудио в облако. Если пропустить, будет работать обычный системный ввод — докачать можно в Настройках."
+                    ),
+                    Triple(
+                        "Жесты",
+                        "Удержание, фиксация и отмена",
+                        "Зажми микрофон и диктуй. Потяни вверх — зафиксировать запись (пауза завершит ввод), потяни влево — отменить."
+                    )
+                )
+            )
+        )
+
+        fun renderState(st: TinyAsrManager.DownloadState) {
+            val nativeOk = TinyAsrNative.isLibraryLoaded
+            val downloaded = TinyAsrManager.isModelDownloaded(this@OnboardingActivity)
+            val sizeStr = TinyAsrManager.formatMb(TinyAsrManager.getInstalledSizeBytes(this@OnboardingActivity))
+            val cardBg = dlCard.background as? GradientDrawable
+            val badgeBg = badgeTv.background as? GradientDrawable
+            when (st) {
+                is TinyAsrManager.DownloadState.Downloading -> {
+                    cardBg?.setStroke(dp(1), pal.primary)
+                    badgeTv.text = if (st.percent in 1..99) "${st.percent}%" else "Загрузка"
+                    badgeTv.setTextColor(pal.onPrimary)
+                    badgeBg?.setColor(pal.primary)
+                    statusTv.text = "${st.detail}\nМожно нажать «Далее» — загрузка дойдёт в фоне."
+                    statusTv.setTextColor(pal.primary)
+                    progressView.visibility = View.VISIBLE
+                    progressView.isIndeterminate = st.percent <= 0 || st.percent >= 100
+                    progressView.progress = st.percent.coerceIn(0, 100)
+                    actionBtn.text = "Отменить загрузку"
+                    actionBtn.setTextColor(pal.onSecondaryContainer)
+                    actionBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.secondaryContainer, 0, 1, density)
+                    actionBtn.setOnClickListener { TinyAsrManager.cancelDownload() }
+                }
+                is TinyAsrManager.DownloadState.Error -> {
+                    cardBg?.setStroke(dp(1), pal.onErrorContainer)
+                    badgeTv.text = "Ошибка"
+                    badgeTv.setTextColor(Color.parseColor("#601410"))
+                    badgeBg?.setColor(Color.parseColor("#F2B8B5"))
+                    statusTv.text = "Не удалось скачать: ${st.message}"
+                    statusTv.setTextColor(pal.onErrorContainer)
+                    progressView.visibility = View.GONE
+                    actionBtn.text = "Повторить установку"
+                    actionBtn.setTextColor(pal.onPrimary)
+                    actionBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.primary, 0, 1, density)
+                    actionBtn.setOnClickListener {
+                        prefs.tinyAsrEnabled = true
+                        TinyAsrManager.startDownload(this@OnboardingActivity)
+                    }
+                }
+                is TinyAsrManager.DownloadState.Idle -> {
+                    progressView.visibility = View.GONE
+                    if (downloaded && nativeOk) {
+                        cardBg?.setStroke(dp(1), Color.parseColor("#B5F1CC"))
+                        badgeTv.text = "Готово"
+                        badgeTv.setTextColor(Color.parseColor("#0F3822"))
+                        badgeBg?.setColor(Color.parseColor("#B5F1CC"))
+                        statusTv.text = "Установлено ($sizeStr на диске) — офлайн-диктовка уже активна в чате и оверлее."
+                        statusTv.setTextColor(pal.onSurface)
+                        actionBtn.text = "Обновить модель"
+                        actionBtn.setTextColor(pal.onSecondaryContainer)
+                        actionBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.secondaryContainer, 0, 1, density)
+                        actionBtn.setOnClickListener {
+                            prefs.tinyAsrEnabled = true
+                            TinyAsrManager.startDownload(this@OnboardingActivity)
+                        }
+                    } else if (!nativeOk) {
+                        cardBg?.setStroke(dp(1), pal.outlineVariant)
+                        badgeTv.text = "Системный"
+                        badgeTv.setTextColor(pal.onSecondaryContainer)
+                        badgeBg?.setColor(pal.secondaryContainer)
+                        statusTv.text = "Нативный модуль arm64-v8a недоступен на этом устройстве — будет использоваться системный ввод."
+                        statusTv.setTextColor(pal.onSurfaceVariant)
+                        actionBtn.text = "Попробовать скачать (~34 МБ)"
+                        actionBtn.setTextColor(pal.onSecondaryContainer)
+                        actionBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.secondaryContainer, 0, 1, density)
+                        actionBtn.setOnClickListener {
+                            prefs.tinyAsrEnabled = true
+                            TinyAsrManager.startDownload(this@OnboardingActivity)
+                        }
+                    } else {
+                        cardBg?.setStroke(dp(1), pal.outlineVariant)
+                        badgeTv.text = "~34 МБ"
+                        badgeTv.setTextColor(pal.onSecondaryContainer)
+                        badgeBg?.setColor(pal.secondaryContainer)
+                        statusTv.text = "Установи сейчас — модель скачается один раз и останется в памяти после обновлений."
+                        statusTv.setTextColor(pal.onSurfaceVariant)
+                        actionBtn.text = "Установить модель (~34 МБ)"
+                        actionBtn.setTextColor(pal.onPrimary)
+                        actionBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.primary, 0, 1, density)
+                        actionBtn.setOnClickListener {
+                            prefs.tinyAsrEnabled = true
+                            TinyAsrManager.startDownload(this@OnboardingActivity)
+                        }
+                    }
+                }
+            }
+        }
+
+        voiceStateJob = lifecycleScope.launch {
+            TinyAsrManager.downloadState.collect { st ->
+                renderState(st)
+            }
+        }
+    }
+
+    private fun populateSlideOverlayAndTips(parent: LinearLayout) {
+        addHeroHeader(
+            parent,
+            R.drawable.ic_lasso,
+            "Пульт, эффекты и фишки",
             "Полный контроль над агентом в любой момент и полезные инструменты в Настройках."
         )
         parent.addView(
