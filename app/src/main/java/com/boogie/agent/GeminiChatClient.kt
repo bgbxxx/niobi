@@ -1229,24 +1229,37 @@ object GeminiChatClient {
                     }
                 }
             }
+            val preferNonLite = hasAnyChatImages || routePlan.tier == ChatTier.SMART
             if (!strictMode && chatSticky?.provider == AiProvider.GEMINI) {
                 val stModel = chatSticky.model
+                val stIsLite = stModel.contains("lite", ignoreCase = true)
+                val skipLiteSticky = stIsLite &&
+                    !primaryModel.contains("lite", ignoreCase = true) &&
+                    (preferNonLite || routePlan.tier == ChatTier.BALANCED)
                 val stUsable = (GeminiApiClient.modelBlockedUntilMs["gemini|$stModel"] ?: 0L) <= nowMs &&
                     (modelOverloadedUntilMs[stModel] ?: 0L) <= nowMs &&
                     !ModelAvailabilityTester.isFreshlyUnavailable("gemini", stModel, nowMs)
-                if (stUsable) {
+                if (!stUsable) {
+                    GeminiApiClient.clearStickyModel("chat", AiProvider.GEMINI, "", stModel)
+                } else if (skipLiteSticky) {
+                    val mediaSuffix = if (hasAnyChatImages) "+медиа" else ""
+                    log("[STICKY] Пропускаю lite-модель Gemini/$stModel для tier=${routePlan.tier.id}$mediaSuffix")
+                } else {
                     effModelsToTry.removeAll { it.equals(stModel, ignoreCase = true) }
                     effModelsToTry.add(0, stModel)
                     log("[STICKY] Приоритет последней живой модели: Gemini/$stModel (осталось ${GeminiApiClient.formatStickyRemaining(chatSticky.expiresAtMs, nowMs)})")
-                } else {
-                    GeminiApiClient.clearStickyModel("chat", AiProvider.GEMINI, "", stModel)
                 }
             }
 
             val remainingModels = effModelsToTry.toMutableList()
-            val preferNonLite = hasAnyChatImages || routePlan.tier == ChatTier.SMART
 
             fun pickNextGeminiModel(): String {
+                if (!strictMode && remainingModels.isNotEmpty()) {
+                    val nowCheck = System.currentTimeMillis()
+                    remainingModels.removeAll { cand ->
+                        (GeminiApiClient.modelBlockedUntilMs["gemini|$cand"] ?: 0L) > nowCheck
+                    }
+                }
                 if (remainingModels.isEmpty()) return ""
                 if (strictMode || consecutive503Models < 2 || remainingModels.size == 1) {
                     return remainingModels.removeAt(0)
@@ -1985,7 +1998,11 @@ object GeminiChatClient {
                                 if (modelWasHealthy) {
                                     modelOverloadedUntilMs.remove(model)
                                     GeminiApiClient.unblockModel("gemini|$model")
-                                    GeminiApiClient.recordStickyModel("chat", prefs, AiProvider.GEMINI, "", model, visionCapable = true)
+                                    val isLiteFallback = model.contains("lite", ignoreCase = true) &&
+                                        !primaryModel.contains("lite", ignoreCase = true)
+                                    if (!isLiteFallback) {
+                                        GeminiApiClient.recordStickyModel("chat", prefs, AiProvider.GEMINI, "", model, visionCapable = true)
+                                    }
                                     ModelAvailabilityTester.recordPassiveOk("gemini", model, System.currentTimeMillis() - startMs)
                                 } else {
                                     GeminiApiClient.clearStickyModel("chat", AiProvider.GEMINI, "", model)
