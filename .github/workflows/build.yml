@@ -69,7 +69,7 @@ jobs:
           test -x "$CC"
           rm -rf /tmp/tinyasr_src
           git clone --depth 1 --filter=blob:none --sparse https://github.com/dkaraush/tinyasr.git /tmp/tinyasr_src
-          git -C /tmp/tinyasr_src sparse-checkout set src include Cargo.toml README.md LICENSE
+          git -C /tmp/tinyasr_src sparse-checkout set src include
           (
             cd /tmp/tinyasr_src
             CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" \
