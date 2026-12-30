@@ -162,7 +162,9 @@ object GeminiChatClient {
     }
 
     private fun resolveChatClient(timeoutMul: Float): OkHttpClient {
-        val base = if (System.currentTimeMillis() < forceHttp1UntilMs) clientHttp1 else client
+        val nowCli = System.currentTimeMillis()
+        val useHttp1 = nowCli < forceHttp1UntilMs || nowCli < GeminiApiClient.sharedForceHttp1UntilMs
+        val base = if (useHttp1) clientHttp1 else client
         return if (kotlin.math.abs(timeoutMul - 1.0f) > 0.02f) {
             base.newBuilder()
                 .connectTimeout((base.connectTimeoutMillis * timeoutMul).toLong().coerceIn(3_000L, 60_000L), TimeUnit.MILLISECONDS)
@@ -236,6 +238,7 @@ object GeminiChatClient {
         searchDisabledUntilMs.clear()
         search429Streaks.clear()
         forceHttp1UntilMs = 0L
+        GeminiApiClient.sharedForceHttp1UntilMs = 0L
         FastChatRouter.clearLocalCooldowns()
         try {
             client.connectionPool.evictAll()
@@ -1562,6 +1565,7 @@ object GeminiChatClient {
                                         log("[CHAT-NET] Сбой TLS/HTTP2 во время SSE (${readEx.javaClass.simpleName}) — сброс сокетов и переход на HTTP/1.1 на 10 мин")
                                     }
                                     forceHttp1UntilMs = nowTls + HTTP1_FALLBACK_COOLDOWN_MS
+                                    GeminiApiClient.markSharedHttp1Fallback()
                                 }
                                 if (acc.isNotEmpty()) {
                                     streamBroken = true
@@ -1774,6 +1778,7 @@ object GeminiChatClient {
                                                     if (isTlsOrStreamResetError(cReadEx)) {
                                                         try { client.connectionPool.evictAll() } catch (_: Exception) {}
                                                         forceHttp1UntilMs = System.currentTimeMillis() + HTTP1_FALLBACK_COOLDOWN_MS
+                                                        GeminiApiClient.markSharedHttp1Fallback()
                                                     }
                                                     if (partAcc.isNotEmpty()) {
                                                         nextBroken = true
@@ -1883,6 +1888,7 @@ object GeminiChatClient {
                                         if (isTlsOrStreamResetError(cEx)) {
                                             try { client.connectionPool.evictAll() } catch (_: Exception) {}
                                             forceHttp1UntilMs = System.currentTimeMillis() + HTTP1_FALLBACK_COOLDOWN_MS
+                                            GeminiApiClient.markSharedHttp1Fallback()
                                         }
                                         if (cEx is java.net.SocketTimeoutException || cEx is java.io.InterruptedIOException || isTlsOrStreamResetError(cEx)) {
                                             modelOverloadedUntilMs[tryModel] = System.currentTimeMillis() + MODEL_503_COOLDOWN_MS
@@ -2053,6 +2059,7 @@ object GeminiChatClient {
                                 log("[CHAT-NET] Сбой TLS/HTTP2 (${e.javaClass.simpleName}) — сброс сокетов и переход на HTTP/1.1 на 10 мин")
                             }
                             forceHttp1UntilMs = nowTls + HTTP1_FALLBACK_COOLDOWN_MS
+                            GeminiApiClient.markSharedHttp1Fallback()
                             if (wasHttp1BeforeReq && excDurMs >= SLOW_STREAM_DROP_MS) {
                                 slowStreamDrop = true
                                 modelOverloadMs += excDurMs

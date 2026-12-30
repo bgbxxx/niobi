@@ -30,6 +30,42 @@ class GeminiApiClient(private val prefs: PrefsManager) {
         internal const val MODEL_BLOCKED_COOLDOWN_MS = 1_800_000L
         internal val providerBlockedUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
         internal const val PROVIDER_BLOCKED_COOLDOWN_MS = 600_000L
+        internal const val HTTP1_FALLBACK_COOLDOWN_MS = 600_000L
+        @Volatile
+        internal var sharedForceHttp1UntilMs: Long = 0L
+
+        internal fun isTlsOrStreamResetError(e: Throwable): Boolean {
+            var cur: Throwable? = e
+            var depth = 0
+            while (cur != null && depth < 6) {
+                if (cur is javax.net.ssl.SSLException ||
+                    cur is okhttp3.internal.http2.StreamResetException ||
+                    cur is java.io.EOFException
+                ) {
+                    return true
+                }
+                val msg = cur.message.orEmpty()
+                if (msg.contains("BAD_DECRYPT", ignoreCase = true) ||
+                    msg.contains("BAD_RECORD_MAC", ignoreCase = true) ||
+                    msg.contains("SSL", ignoreCase = true) ||
+                    msg.contains("PROTOCOL_ERROR", ignoreCase = true) ||
+                    msg.contains("stream was reset", ignoreCase = true) ||
+                    msg.contains("unexpected end of stream", ignoreCase = true)
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        internal fun markSharedHttp1Fallback(): Boolean {
+            val now = System.currentTimeMillis()
+            val wasActive = now < sharedForceHttp1UntilMs
+            sharedForceHttp1UntilMs = maxOf(sharedForceHttp1UntilMs, now + HTTP1_FALLBACK_COOLDOWN_MS)
+            return !wasActive
+        }
         internal const val ZERO_LIMIT_COOLDOWN_MS = 6L * 3_600_000L
         internal const val NOT_FOUND_COOLDOWN_MS = 12L * 3_600_000L
         private val noThinkingModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -196,14 +232,33 @@ class GeminiApiClient(private val prefs: PrefsManager) {
         .callTimeout(45, TimeUnit.SECONDS)
         .build()
 
+    private val clientHttp1 by lazy {
+        client.newBuilder()
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .build()
+    }
+
+    private val thinkingClientHttp1 by lazy {
+        thinkingClient.newBuilder()
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .build()
+    }
+
+    @Volatile private var retryHttp1Once: Boolean = false
+
     private fun resolveClient(base: OkHttpClient): OkHttpClient {
+        val effBase = if (System.currentTimeMillis() < sharedForceHttp1UntilMs) {
+            if (base === thinkingClient) thinkingClientHttp1 else clientHttp1
+        } else {
+            base
+        }
         val mul = prefs.effectiveTimeoutMultiplier
-        if (kotlin.math.abs(mul - 1.0f) <= 0.02f) return base
-        return base.newBuilder()
-            .connectTimeout((base.connectTimeoutMillis * mul).toLong().coerceIn(3_000L, 60_000L), TimeUnit.MILLISECONDS)
-            .readTimeout((base.readTimeoutMillis * mul).toLong().coerceIn(6_000L, 180_000L), TimeUnit.MILLISECONDS)
-            .writeTimeout((base.writeTimeoutMillis * mul).toLong().coerceIn(6_000L, 180_000L), TimeUnit.MILLISECONDS)
-            .callTimeout((base.callTimeoutMillis * mul).toLong().coerceIn(10_000L, 300_000L), TimeUnit.MILLISECONDS)
+        if (kotlin.math.abs(mul - 1.0f) <= 0.02f) return effBase
+        return effBase.newBuilder()
+            .connectTimeout((effBase.connectTimeoutMillis * mul).toLong().coerceIn(3_000L, 60_000L), TimeUnit.MILLISECONDS)
+            .readTimeout((effBase.readTimeoutMillis * mul).toLong().coerceIn(6_000L, 180_000L), TimeUnit.MILLISECONDS)
+            .writeTimeout((effBase.writeTimeoutMillis * mul).toLong().coerceIn(6_000L, 180_000L), TimeUnit.MILLISECONDS)
+            .callTimeout((effBase.callTimeoutMillis * mul).toLong().coerceIn(10_000L, 300_000L), TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -211,9 +266,12 @@ class GeminiApiClient(private val prefs: PrefsManager) {
 
     fun cancelActiveRequest() {
         cancelRequested = true
+        retryHttp1Once = false
         try {
             client.dispatcher.cancelAll()
             thinkingClient.dispatcher.cancelAll()
+            clientHttp1.dispatcher.cancelAll()
+            thinkingClientHttp1.dispatcher.cancelAll()
             MultiProviderAdapter.cancelActiveAgentRequests()
         } catch (_: Exception) {}
     }
@@ -834,13 +892,30 @@ $chatStyleRule
                         e
                     }
                     AgentState.addDetailedOnly("[API] EXC (${durMs}ms) ; $model ; ${e.javaClass.simpleName}: ${e.message}")
-                    if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) {
+                    if (isTlsOrStreamResetError(e)) {
+                        try { client.connectionPool.evictAll() } catch (_: Exception) {}
+                        try { thinkingClient.connectionPool.evictAll() } catch (_: Exception) {}
+                        val switchedNow = markSharedHttp1Fallback()
+                        if (switchedNow) {
+                            AgentState.addDetailedOnly("[API-NET] Сбой TLS/HTTP2 (${e.javaClass.simpleName}) — сброс сокетов и переход на HTTP/1.1 на 10 мин")
+                            retryHttp1Once = true
+                            shouldDelay = true
+                        } else {
+                            overloadErrors++
+                        }
+                    } else if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) {
                         timedOutModel = true
                         break
+                    } else {
+                        overloadErrors++
                     }
-                    overloadErrors++
                 } finally {
                     cancelHandle?.dispose()
+                }
+                if (retryHttp1Once) {
+                    retryHttp1Once = false
+                    delay(250)
+                    continue
                 }
                 if (!retryNoThinkingNow) {
                     if (shouldDelay) {

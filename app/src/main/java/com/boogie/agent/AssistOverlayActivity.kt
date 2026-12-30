@@ -2949,193 +2949,219 @@ class AssistOverlayActivity : AppCompatActivity() {
     }
 
     /**
-     * 3D-барабан (горизонтальный цилиндр) для текста пилюли «Чаты»:
-     * старый текст прокручивается вверх по дуге цилиндра, новый выкручивается снизу,
-     * а ширина контейнера (и всей пилюли) синхронно и плавно морфится под новую строку.
+     * Плавный 3D-барабан (горизонтальный цилиндр) для текста пилюли «Чаты»:
+     * рисует пред-обрезанные строки напрямую на Canvas (ноль пересчётов TextView и троеточия на кадр),
+     * пока ширина пилюли синхронно и без рывков раскрывается под новую надпись.
      */
     private class ChatsChipCylinderLabelView(
         ctx: Context,
         initialTextColor: Int
-    ) : FrameLayout(ctx) {
+    ) : View(ctx) {
         private val d = resources.displayMetrics.density
         private fun dp(v: Int): Int = (v * d).toInt()
-        private fun dpF(v: Float): Float = v * d
 
-        private val currentTv = createLabelTv(initialTextColor)
-        private val outgoingTv = createLabelTv(initialTextColor).apply {
-            visibility = View.GONE
+        private val textPaint = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            textSize = android.util.TypedValue.applyDimension(
+                android.util.TypedValue.COMPLEX_UNIT_SP,
+                11.5f,
+                resources.displayMetrics
+            )
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            color = initialTextColor
         }
 
-        private var displayedText: String = "Чаты"
-        private var currentMaxWidthPx: Int = dp(120)
+        private var rawText: String = "Чаты"
+        private var currentStr: String = "Чаты"
+        private var currentColor: Int = initialTextColor
+        private var outgoingStr: String = ""
+        private var outgoingColor: Int = initialTextColor
+
+        private var measuredWidthPx: Int = 0
+        private var isRolling: Boolean = false
+        private var rollProgress: Float = 1f
         private var rollAnimator: android.animation.ValueAnimator? = null
 
         init {
-            clipChildren = true
-            clipToPadding = true
-            addView(outgoingTv)
-            addView(currentTv)
-            currentTv.text = displayedText
+            measuredWidthPx = measureStringWidth(currentStr, dp(164))
         }
 
-        private fun createLabelTv(color: Int): TextView = TextView(context).apply {
-            textSize = 11.5f
-            isSingleLine = true
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            includeFontPadding = false
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(color)
-            cameraDistance = 9000f * d
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT, Gravity.CENTER_VERTICAL or Gravity.START)
-        }
-
-        private fun measureTargetWidth(label: String, maxW: Int): Int {
+        private fun ellipsizeOnce(label: String, maxW: Int): String {
             val safeMax = maxW.coerceAtLeast(dp(36))
-            if (label.isEmpty()) return dp(24)
-            val ellipsized = TextUtils.ellipsize(label, currentTv.paint, safeMax.toFloat(), TextUtils.TruncateAt.END)
-            val measured = ceil(currentTv.paint.measureText(ellipsized, 0, ellipsized.length).toDouble()).toInt()
-            return (measured + dp(2)).coerceIn(dp(24), safeMax)
+            if (label.isEmpty()) return ""
+            return TextUtils.ellipsize(label, textPaint, safeMax.toFloat(), TextUtils.TruncateAt.END).toString()
         }
 
-        private fun applyWidthPx(wPx: Int) {
-            val lp = layoutParams
-            if (lp != null && lp.width != wPx) {
-                lp.width = wPx
-                layoutParams = lp
+        private fun measureStringWidth(ellipsized: String, maxW: Int): Int {
+            val safeMax = maxW.coerceAtLeast(dp(36))
+            if (ellipsized.isEmpty()) return dp(24)
+            val w = ceil(textPaint.measureText(ellipsized).toDouble()).toInt()
+            return (w + dp(2)).coerceIn(dp(24), safeMax)
+        }
+
+        private fun setAnimatedWidthPx(wPx: Int) {
+            val clamped = wPx.coerceAtLeast(dp(20))
+            if (measuredWidthPx != clamped) {
+                measuredWidthPx = clamped
+                requestLayout()
             }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+                MeasureSpec.getSize(heightMeasureSpec)
+            } else {
+                dp(32)
+            }
+            val w = resolveSize(measuredWidthPx, widthMeasureSpec)
+            setMeasuredDimension(w, h)
         }
 
         fun cancelAnimation() {
             rollAnimator?.cancel()
             rollAnimator = null
+            isRolling = false
+            rollProgress = 1f
         }
 
         fun setLabel(text: String, maxWidthPx: Int, textColor: Int, animate: Boolean) {
             val safeMaxW = maxWidthPx.coerceAtLeast(dp(44))
-            val targetW = measureTargetWidth(text, safeMaxW)
-            val textChanged = text != displayedText
-            val startW = (layoutParams?.width?.takeIf { it > 0 } ?: width).takeIf { it > 0 } ?: targetW
+            val nextEllipsized = ellipsizeOnce(text, safeMaxW)
+            val targetW = measureStringWidth(nextEllipsized, safeMaxW)
+            val textChanged = text != rawText
+            val startW = (if (measuredWidthPx > 0) measuredWidthPx else width).takeIf { it > 0 } ?: targetW
             val canAnimate = animate && isLaidOut && width > 0
 
             if (!canAnimate) {
                 cancelAnimation()
-                displayedText = text
-                currentMaxWidthPx = safeMaxW
-                currentTv.maxWidth = safeMaxW
-                currentTv.text = text
-                currentTv.setTextColor(textColor)
-                currentTv.translationY = 0f
-                currentTv.rotationX = 0f
-                currentTv.scaleY = 1f
-                currentTv.alpha = 1f
-                outgoingTv.visibility = View.GONE
-                applyWidthPx(targetW)
+                rawText = text
+                currentStr = nextEllipsized
+                currentColor = textColor
+                outgoingStr = ""
+                setAnimatedWidthPx(targetW)
+                invalidate()
                 return
             }
 
             if (!textChanged) {
-                currentMaxWidthPx = safeMaxW
-                currentTv.maxWidth = safeMaxW
-                currentTv.setTextColor(textColor)
-                if (rollAnimator == null && abs(startW - targetW) >= dp(2)) {
+                val colorChanged = currentColor != textColor
+                currentColor = textColor
+                if (nextEllipsized != currentStr) {
+                    currentStr = nextEllipsized
+                }
+                if (!isRolling && abs(startW - targetW) >= dp(2)) {
+                    rollAnimator?.cancel()
                     rollAnimator = android.animation.ValueAnimator.ofInt(startW, targetW).apply {
                         duration = 240L
-                        interpolator = DecelerateInterpolator(2.0f)
+                        interpolator = android.view.animation.PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
                         addUpdateListener { anim ->
-                            applyWidthPx(anim.animatedValue as Int)
+                            setAnimatedWidthPx(anim.animatedValue as Int)
                         }
                         addListener(object : android.animation.AnimatorListenerAdapter() {
                             override fun onAnimationEnd(animation: android.animation.Animator) {
                                 if (rollAnimator === animation) rollAnimator = null
-                                applyWidthPx(targetW)
+                                setAnimatedWidthPx(targetW)
                             }
                         })
                         start()
                     }
-                } else if (rollAnimator == null) {
-                    applyWidthPx(targetW)
+                } else if (!isRolling) {
+                    setAnimatedWidthPx(targetW)
                 }
+                if (colorChanged) invalidate()
                 return
             }
 
-            val prevText = displayedText
-            val prevColor = currentTv.currentTextColor
-            val prevMaxW = currentMaxWidthPx
+            val prevStr = currentStr
+            val prevCol = currentColor
             cancelAnimation()
 
-            displayedText = text
-            currentMaxWidthPx = safeMaxW
-
-            outgoingTv.maxWidth = maxOf(prevMaxW, startW)
-            outgoingTv.text = prevText
-            outgoingTv.setTextColor(prevColor)
-            outgoingTv.visibility = View.VISIBLE
-            outgoingTv.translationY = 0f
-            outgoingTv.rotationX = 0f
-            outgoingTv.scaleY = 1f
-            outgoingTv.alpha = 1f
-
-            currentTv.maxWidth = safeMaxW
-            currentTv.text = text
-            currentTv.setTextColor(textColor)
-            currentTv.visibility = View.VISIBLE
-
-            val cylinderH = (height.takeIf { it > 0 }?.toFloat() ?: dpF(32f))
-            val radius = cylinderH * 0.44f
-            val halfPi = (PI * 0.5).toFloat()
+            rawText = text
+            outgoingStr = prevStr
+            outgoingColor = prevCol
+            currentStr = nextEllipsized
+            currentColor = textColor
+            isRolling = true
+            rollProgress = 0f
 
             rollAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 320L
-                interpolator = android.view.animation.PathInterpolator(0.20f, 0.92f, 0.24f, 1.0f)
+                duration = 310L
+                interpolator = android.view.animation.PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
-                    val curW = (startW + (targetW - startW) * t).roundToInt().coerceAtLeast(dp(24))
-                    applyWidthPx(curW)
-
-                    val pivotYVal = cylinderH * 0.5f
-                    val pivotXVal = curW * 0.5f
-                    outgoingTv.pivotX = pivotXVal
-                    outgoingTv.pivotY = pivotYVal
-                    currentTv.pivotX = pivotXVal
-                    currentTv.pivotY = pivotYVal
-
-                    // Старый текст прокручивается вверх по цилиндру (0° -> +90°)
-                    val tOut = (t * 1.14f).coerceIn(0f, 1f)
-                    val aOut = tOut * halfPi
-                    val cosOut = cos(aOut).coerceIn(0f, 1f)
-                    outgoingTv.translationY = -radius * sin(aOut)
-                    outgoingTv.rotationX = Math.toDegrees(aOut.toDouble()).toFloat() * 0.92f
-                    outgoingTv.scaleY = 0.34f + 0.66f * cosOut
-                    outgoingTv.alpha = cosOut.pow(1.45f)
-
-                    // Новый текст выкручивается снизу по цилиндру (-90° -> 0°)
-                    val tIn = ((t - 0.05f) / 0.95f).coerceIn(0f, 1f)
-                    val aIn = (1f - tIn) * halfPi
-                    val cosIn = cos(aIn).coerceIn(0f, 1f)
-                    currentTv.translationY = radius * sin(aIn)
-                    currentTv.rotationX = -Math.toDegrees(aIn.toDouble()).toFloat() * 0.92f
-                    currentTv.scaleY = 0.34f + 0.66f * cosIn
-                    currentTv.alpha = cosIn.pow(1.30f)
+                    rollProgress = t
+                    val curW = (startW + (targetW - startW) * t).roundToInt()
+                    setAnimatedWidthPx(curW)
+                    invalidate()
                 }
                 addListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: android.animation.Animator) {
                         if (rollAnimator === animation) rollAnimator = null
-                        outgoingTv.visibility = View.GONE
-                        outgoingTv.translationY = 0f
-                        outgoingTv.rotationX = 0f
-                        outgoingTv.scaleY = 1f
-                        outgoingTv.alpha = 1f
-                        currentTv.translationY = 0f
-                        currentTv.rotationX = 0f
-                        currentTv.scaleY = 1f
-                        currentTv.alpha = 1f
-                        applyWidthPx(targetW)
+                        isRolling = false
+                        rollProgress = 1f
+                        outgoingStr = ""
+                        setAnimatedWidthPx(targetW)
+                        invalidate()
                     }
                 })
                 start()
             }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val cy = h * 0.5f
+            val fm = textPaint.fontMetrics
+            val baselineOffset = -(fm.ascent + fm.descent) * 0.5f
+
+            canvas.save()
+            canvas.clipRect(0f, 0f, w, h)
+
+            if (!isRolling || outgoingStr.isEmpty()) {
+                textPaint.color = currentColor
+                textPaint.alpha = Color.alpha(currentColor)
+                canvas.drawText(currentStr, 0f, cy + baselineOffset, textPaint)
+                canvas.restore()
+                return
+            }
+
+            val t = rollProgress.coerceIn(0f, 1f)
+            val halfPi = (PI * 0.5).toFloat()
+            val radius = h * 0.42f
+
+            // Старый текст прокручивается вверх по поверхности горизонтального цилиндра
+            val tOut = (t * 1.15f).coerceIn(0f, 1f)
+            val aOut = tOut * halfPi
+            val cosOut = cos(aOut).coerceIn(0f, 1f)
+            val alphaOut = (cosOut.pow(1.35f) * Color.alpha(outgoingColor)).toInt().coerceIn(0, 255)
+            if (alphaOut > 2) {
+                canvas.save()
+                canvas.translate(0f, cy - radius * sin(aOut))
+                canvas.scale(1f, cosOut.coerceAtLeast(0.06f))
+                textPaint.color = outgoingColor
+                textPaint.alpha = alphaOut
+                canvas.drawText(outgoingStr, 0f, baselineOffset, textPaint)
+                canvas.restore()
+            }
+
+            // Новый текст выкручивается снизу по поверхности горизонтального цилиндра
+            val tIn = ((t - 0.06f) / 0.94f).coerceIn(0f, 1f)
+            val aIn = (1f - tIn) * halfPi
+            val cosIn = cos(aIn).coerceIn(0f, 1f)
+            val alphaIn = (cosIn.pow(1.25f) * Color.alpha(currentColor)).toInt().coerceIn(0, 255)
+            if (alphaIn > 2) {
+                canvas.save()
+                canvas.translate(0f, cy + radius * sin(aIn))
+                canvas.scale(1f, cosIn.coerceAtLeast(0.06f))
+                textPaint.color = currentColor
+                textPaint.alpha = alphaIn
+                canvas.drawText(currentStr, 0f, baselineOffset, textPaint)
+                canvas.restore()
+            }
+
+            canvas.restore()
         }
     }
 
