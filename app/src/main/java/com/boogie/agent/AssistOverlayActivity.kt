@@ -64,8 +64,13 @@ class AssistOverlayActivity : AppCompatActivity() {
     private lateinit var modeSwitchGroup: Md3eConnectedGroup
     private lateinit var chatsChipBtn: LinearLayout
     private lateinit var chatsChipIconIv: ImageView
-    private lateinit var chatsChipLabelTv: TextView
+    private lateinit var chatsChipLabelView: ChatsChipCylinderLabelView
     private lateinit var chatsChipChevronTv: TextView
+    private var chatsChipColorAnimator: android.animation.ValueAnimator? = null
+    private var chatsChipCurBgColor: Int = Color.TRANSPARENT
+    private var chatsChipCurStrokeColor: Int = Color.TRANSPARENT
+    private var chatsChipCurIconColor: Int = Color.TRANSPARENT
+    private var chatsChipCurChevronColor: Int = Color.TRANSPARENT
     private lateinit var newChatIconBtn: FrameLayout
     private lateinit var openInChatIconBtn: Md3eCircleIconButton
     private lateinit var sessionPickerCard: LinearLayout
@@ -1144,14 +1149,10 @@ class AssistOverlayActivity : AppCompatActivity() {
             setColorFilter(pal.onSurfaceVariant)
             layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(5) }
         }
-        chatsChipLabelTv = TextView(this).apply {
-            text = "Чаты"
-            textSize = 11.5f
-            isSingleLine = true
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(pal.onSurface)
+        chatsChipLabelView = ChatsChipCylinderLabelView(this, pal.onSurface).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT
+            )
         }
         chatsChipChevronTv = TextView(this).apply {
             text = "▾"
@@ -1162,6 +1163,10 @@ class AssistOverlayActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { marginStart = dp(4) }
         }
+        chatsChipCurBgColor = Color.argb(242, Color.red(pal.surfaceContainerHigh), Color.green(pal.surfaceContainerHigh), Color.blue(pal.surfaceContainerHigh))
+        chatsChipCurStrokeColor = pal.outlineVariant
+        chatsChipCurIconColor = pal.onSurfaceVariant
+        chatsChipCurChevronColor = pal.onSurfaceVariant
         chatsChipBtn = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1169,16 +1174,16 @@ class AssistOverlayActivity : AppCompatActivity() {
             minimumHeight = dp(32)
             elevation = dp(4).toFloat()
             background = GradientDrawable().apply {
-                setColor(Color.argb(242, Color.red(pal.surfaceContainerHigh), Color.green(pal.surfaceContainerHigh), Color.blue(pal.surfaceContainerHigh)))
+                setColor(chatsChipCurBgColor)
                 cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), pal.outlineVariant)
+                setStroke(dp(1), chatsChipCurStrokeColor)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)
             )
             contentDescription = "Переключить чат"
             addView(chatsChipIconIv)
-            addView(chatsChipLabelTv)
+            addView(chatsChipLabelView)
             addView(chatsChipChevronTv)
             Md3eStyle.applySpringPress(this, 0.95f)
             setOnClickListener { toggleSessionPicker() }
@@ -1677,7 +1682,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         val targetH = measurePickerTargetHeightPx()
         sessionPickerScroll.scrollTo(0, 0)
         animatePickerHeightTo(targetH, opening = true, durationMs = 250L)
-        updateChatsChipUi(animateActions = false)
+        updateChatsChipUi(animateActions = false, animateChip = true)
     }
 
     private fun closeSessionPicker(animate: Boolean) {
@@ -1716,7 +1721,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         if (feedList.childCount > 0 && feedScroll.visibility != View.VISIBLE) {
             feedScroll.visibility = View.VISIBLE
         }
-        updateChatsChipUi(animateActions = false)
+        updateChatsChipUi(animateActions = false, animateChip = animate)
     }
 
     private fun updatePickerSelectionHighlights(selectedSid: String?) {
@@ -1920,33 +1925,85 @@ class AssistOverlayActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateChatsChipUi(animateActions: Boolean) {
+    private fun updateChatsChipUi(animateActions: Boolean, animateChip: Boolean = animateActions) {
         if (!::chatsChipBtn.isInitialized) return
         val hasSession = overlaySessionId != null
         val colW = effectiveColumnWidthPx()
         val reserved = if (hasSession) dp(256) else dp(180)
-        chatsChipLabelTv.maxWidth = (colW - reserved).coerceIn(dp(44), dp(164))
+        val maxLabelW = (colW - reserved).coerceIn(dp(44), dp(164))
         val label = when {
             isSessionPickerOpen -> "Чаты"
             hasSession && overlaySessionTitle.isNotBlank() -> overlaySessionTitle
             else -> "Чаты"
         }
-        chatsChipLabelTv.text = label
-        chatsChipChevronTv.text = if (isSessionPickerOpen) "▴" else "▾"
+        val shouldAnim = animateChip && hasEntered && !isDismissing
+
+        val targetBg = if (isSessionPickerOpen) {
+            pal.secondaryContainer
+        } else {
+            Color.argb(242, Color.red(pal.surfaceContainerHigh), Color.green(pal.surfaceContainerHigh), Color.blue(pal.surfaceContainerHigh))
+        }
+        val targetStroke = if (isSessionPickerOpen) pal.primary else pal.outlineVariant
+        val targetIcon = if (isSessionPickerOpen || hasSession) pal.primary else pal.onSurfaceVariant
+        val targetLabelColor = if (isSessionPickerOpen) pal.onSecondaryContainer else pal.onSurface
+        val targetChevronColor = if (isSessionPickerOpen) pal.primary else pal.onSurfaceVariant
+
+        chatsChipLabelView.setLabel(
+            text = label,
+            maxWidthPx = maxLabelW,
+            textColor = targetLabelColor,
+            animate = shouldAnim
+        )
+
+        val targetChevronRot = if (isSessionPickerOpen) 180f else 0f
+        chatsChipChevronTv.animate().cancel()
+        if (shouldAnim) {
+            chatsChipChevronTv.animate()
+                .rotation(targetChevronRot)
+                .setDuration(280L)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.25f))
+                .start()
+        } else {
+            chatsChipChevronTv.rotation = targetChevronRot
+        }
 
         val bg = chatsChipBtn.background as? GradientDrawable
-        if (isSessionPickerOpen) {
-            bg?.setColor(pal.secondaryContainer)
-            bg?.setStroke(dp(1), pal.primary)
-            chatsChipIconIv.setColorFilter(pal.primary)
-            chatsChipLabelTv.setTextColor(pal.onSecondaryContainer)
-            chatsChipChevronTv.setTextColor(pal.primary)
+        chatsChipColorAnimator?.cancel()
+        chatsChipColorAnimator = null
+        val colorsDiffer = chatsChipCurBgColor != targetBg ||
+            chatsChipCurStrokeColor != targetStroke ||
+            chatsChipCurIconColor != targetIcon ||
+            chatsChipCurChevronColor != targetChevronColor
+        if (shouldAnim && colorsDiffer) {
+            val fromBg = chatsChipCurBgColor
+            val fromStroke = chatsChipCurStrokeColor
+            val fromIcon = chatsChipCurIconColor
+            val fromChevron = chatsChipCurChevronColor
+            chatsChipColorAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 250L
+                interpolator = DecelerateInterpolator(1.8f)
+                addUpdateListener { anim ->
+                    val f = anim.animatedValue as Float
+                    chatsChipCurBgColor = Md3eStyle.blendColors(fromBg, targetBg, f)
+                    chatsChipCurStrokeColor = Md3eStyle.blendColors(fromStroke, targetStroke, f)
+                    chatsChipCurIconColor = Md3eStyle.blendColors(fromIcon, targetIcon, f)
+                    chatsChipCurChevronColor = Md3eStyle.blendColors(fromChevron, targetChevronColor, f)
+                    bg?.setColor(chatsChipCurBgColor)
+                    bg?.setStroke(dp(1), chatsChipCurStrokeColor)
+                    chatsChipIconIv.setColorFilter(chatsChipCurIconColor)
+                    chatsChipChevronTv.setTextColor(chatsChipCurChevronColor)
+                }
+                start()
+            }
         } else {
-            bg?.setColor(Color.argb(242, Color.red(pal.surfaceContainerHigh), Color.green(pal.surfaceContainerHigh), Color.blue(pal.surfaceContainerHigh)))
-            bg?.setStroke(dp(1), pal.outlineVariant)
-            chatsChipIconIv.setColorFilter(if (hasSession) pal.primary else pal.onSurfaceVariant)
-            chatsChipLabelTv.setTextColor(pal.onSurface)
-            chatsChipChevronTv.setTextColor(pal.onSurfaceVariant)
+            chatsChipCurBgColor = targetBg
+            chatsChipCurStrokeColor = targetStroke
+            chatsChipCurIconColor = targetIcon
+            chatsChipCurChevronColor = targetChevronColor
+            bg?.setColor(targetBg)
+            bg?.setStroke(dp(1), targetStroke)
+            chatsChipIconIv.setColorFilter(targetIcon)
+            chatsChipChevronTv.setTextColor(targetChevronColor)
         }
 
         if (hasSession) {
@@ -2872,6 +2929,9 @@ class AssistOverlayActivity : AppCompatActivity() {
         switchAnimGen++
         pickerHeightAnimator?.cancel()
         pickerHeightAnimator = null
+        chatsChipColorAnimator?.cancel()
+        chatsChipColorAnimator = null
+        if (::chatsChipLabelView.isInitialized) chatsChipLabelView.cancelAnimation()
         feedScroll.animate().cancel()
         clearPickerDotAnimators()
         backdropBlurJob?.cancel()
@@ -2886,6 +2946,197 @@ class AssistOverlayActivity : AppCompatActivity() {
             AssistBackgroundManager.enterBackgroundWaiting(applicationContext, sid)
         }
         super.onDestroy()
+    }
+
+    /**
+     * 3D-барабан (горизонтальный цилиндр) для текста пилюли «Чаты»:
+     * старый текст прокручивается вверх по дуге цилиндра, новый выкручивается снизу,
+     * а ширина контейнера (и всей пилюли) синхронно и плавно морфится под новую строку.
+     */
+    private class ChatsChipCylinderLabelView(
+        ctx: Context,
+        initialTextColor: Int
+    ) : FrameLayout(ctx) {
+        private val d = resources.displayMetrics.density
+        private fun dp(v: Int): Int = (v * d).toInt()
+        private fun dpF(v: Float): Float = v * d
+
+        private val currentTv = createLabelTv(initialTextColor)
+        private val outgoingTv = createLabelTv(initialTextColor).apply {
+            visibility = View.GONE
+        }
+
+        private var displayedText: String = "Чаты"
+        private var currentMaxWidthPx: Int = dp(120)
+        private var rollAnimator: android.animation.ValueAnimator? = null
+
+        init {
+            clipChildren = true
+            clipToPadding = true
+            addView(outgoingTv)
+            addView(currentTv)
+            currentTv.text = displayedText
+        }
+
+        private fun createLabelTv(color: Int): TextView = TextView(context).apply {
+            textSize = 11.5f
+            isSingleLine = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(color)
+            cameraDistance = 9000f * d
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT, Gravity.CENTER_VERTICAL or Gravity.START)
+        }
+
+        private fun measureTargetWidth(label: String, maxW: Int): Int {
+            val safeMax = maxW.coerceAtLeast(dp(36))
+            if (label.isEmpty()) return dp(24)
+            val ellipsized = TextUtils.ellipsize(label, currentTv.paint, safeMax.toFloat(), TextUtils.TruncateAt.END)
+            val measured = ceil(currentTv.paint.measureText(ellipsized, 0, ellipsized.length).toDouble()).toInt()
+            return (measured + dp(2)).coerceIn(dp(24), safeMax)
+        }
+
+        private fun applyWidthPx(wPx: Int) {
+            val lp = layoutParams
+            if (lp != null && lp.width != wPx) {
+                lp.width = wPx
+                layoutParams = lp
+            }
+        }
+
+        fun cancelAnimation() {
+            rollAnimator?.cancel()
+            rollAnimator = null
+        }
+
+        fun setLabel(text: String, maxWidthPx: Int, textColor: Int, animate: Boolean) {
+            val safeMaxW = maxWidthPx.coerceAtLeast(dp(44))
+            val targetW = measureTargetWidth(text, safeMaxW)
+            val textChanged = text != displayedText
+            val startW = (layoutParams?.width?.takeIf { it > 0 } ?: width).takeIf { it > 0 } ?: targetW
+            val canAnimate = animate && isLaidOut && width > 0
+
+            if (!canAnimate) {
+                cancelAnimation()
+                displayedText = text
+                currentMaxWidthPx = safeMaxW
+                currentTv.maxWidth = safeMaxW
+                currentTv.text = text
+                currentTv.setTextColor(textColor)
+                currentTv.translationY = 0f
+                currentTv.rotationX = 0f
+                currentTv.scaleY = 1f
+                currentTv.alpha = 1f
+                outgoingTv.visibility = View.GONE
+                applyWidthPx(targetW)
+                return
+            }
+
+            if (!textChanged) {
+                currentMaxWidthPx = safeMaxW
+                currentTv.maxWidth = safeMaxW
+                currentTv.setTextColor(textColor)
+                if (rollAnimator == null && abs(startW - targetW) >= dp(2)) {
+                    rollAnimator = android.animation.ValueAnimator.ofInt(startW, targetW).apply {
+                        duration = 240L
+                        interpolator = DecelerateInterpolator(2.0f)
+                        addUpdateListener { anim ->
+                            applyWidthPx(anim.animatedValue as Int)
+                        }
+                        addListener(object : android.animation.AnimatorListenerAdapter() {
+                            override fun onAnimationEnd(animation: android.animation.Animator) {
+                                if (rollAnimator === animation) rollAnimator = null
+                                applyWidthPx(targetW)
+                            }
+                        })
+                        start()
+                    }
+                } else if (rollAnimator == null) {
+                    applyWidthPx(targetW)
+                }
+                return
+            }
+
+            val prevText = displayedText
+            val prevColor = currentTv.currentTextColor
+            val prevMaxW = currentMaxWidthPx
+            cancelAnimation()
+
+            displayedText = text
+            currentMaxWidthPx = safeMaxW
+
+            outgoingTv.maxWidth = maxOf(prevMaxW, startW)
+            outgoingTv.text = prevText
+            outgoingTv.setTextColor(prevColor)
+            outgoingTv.visibility = View.VISIBLE
+            outgoingTv.translationY = 0f
+            outgoingTv.rotationX = 0f
+            outgoingTv.scaleY = 1f
+            outgoingTv.alpha = 1f
+
+            currentTv.maxWidth = safeMaxW
+            currentTv.text = text
+            currentTv.setTextColor(textColor)
+            currentTv.visibility = View.VISIBLE
+
+            val cylinderH = (height.takeIf { it > 0 }?.toFloat() ?: dpF(32f))
+            val radius = cylinderH * 0.44f
+            val halfPi = (PI * 0.5).toFloat()
+
+            rollAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 320L
+                interpolator = android.view.animation.PathInterpolator(0.20f, 0.92f, 0.24f, 1.0f)
+                addUpdateListener { anim ->
+                    val t = anim.animatedValue as Float
+                    val curW = (startW + (targetW - startW) * t).roundToInt().coerceAtLeast(dp(24))
+                    applyWidthPx(curW)
+
+                    val pivotYVal = cylinderH * 0.5f
+                    val pivotXVal = curW * 0.5f
+                    outgoingTv.pivotX = pivotXVal
+                    outgoingTv.pivotY = pivotYVal
+                    currentTv.pivotX = pivotXVal
+                    currentTv.pivotY = pivotYVal
+
+                    // Старый текст прокручивается вверх по цилиндру (0° -> +90°)
+                    val tOut = (t * 1.14f).coerceIn(0f, 1f)
+                    val aOut = tOut * halfPi
+                    val cosOut = cos(aOut).coerceIn(0f, 1f)
+                    outgoingTv.translationY = -radius * sin(aOut)
+                    outgoingTv.rotationX = Math.toDegrees(aOut.toDouble()).toFloat() * 0.92f
+                    outgoingTv.scaleY = 0.34f + 0.66f * cosOut
+                    outgoingTv.alpha = cosOut.pow(1.45f)
+
+                    // Новый текст выкручивается снизу по цилиндру (-90° -> 0°)
+                    val tIn = ((t - 0.05f) / 0.95f).coerceIn(0f, 1f)
+                    val aIn = (1f - tIn) * halfPi
+                    val cosIn = cos(aIn).coerceIn(0f, 1f)
+                    currentTv.translationY = radius * sin(aIn)
+                    currentTv.rotationX = -Math.toDegrees(aIn.toDouble()).toFloat() * 0.92f
+                    currentTv.scaleY = 0.34f + 0.66f * cosIn
+                    currentTv.alpha = cosIn.pow(1.30f)
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        if (rollAnimator === animation) rollAnimator = null
+                        outgoingTv.visibility = View.GONE
+                        outgoingTv.translationY = 0f
+                        outgoingTv.rotationX = 0f
+                        outgoingTv.scaleY = 1f
+                        outgoingTv.alpha = 1f
+                        currentTv.translationY = 0f
+                        currentTv.rotationX = 0f
+                        currentTv.scaleY = 1f
+                        currentTv.alpha = 1f
+                        applyWidthPx(targetW)
+                    }
+                })
+                start()
+            }
+        }
     }
 
     /**
