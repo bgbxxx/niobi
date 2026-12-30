@@ -269,7 +269,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         if (::bottomColumn.isInitialized) {
             applyOrientationLayout()
-            refreshLandscapeBackdropAsync()
+            refreshLandscapeBackdropAsync(recaptureOnMismatch = true)
             updateExistingFeedWidthsForOrientation()
         }
     }
@@ -630,8 +630,7 @@ class AssistOverlayActivity : AppCompatActivity() {
         )
     }
 
-    private fun refreshLandscapeBackdropAsync() {
-        if (::voiceController.isInitialized) voiceController.release()
+    private fun refreshLandscapeBackdropAsync(recaptureOnMismatch: Boolean = false) {
         backdropBlurJob?.cancel()
         backdropBlurJob = null
         if (!::landscapeZoneBlurView.isInitialized) return
@@ -646,16 +645,43 @@ class AssistOverlayActivity : AppCompatActivity() {
                 }
             }
             if (isFinishing || isDestroyed || isLandscapeMode() != wantLandscape) return@launch
-            val matching = bmp?.takeIf { !it.isRecycled && (it.width > it.height) == wantLandscape }
+            var matching = bmp?.takeIf { !it.isRecycled && (it.width > it.height) == wantLandscape }
             if (matching == null) {
                 landscapeZoneBlurView.setBlurredBackdrop(null, isLandscape = wantLandscape)
-                return@launch
+                if (recaptureOnMismatch && !isDismissing && !isLassoActive) {
+                    val svc = AgentAccessibilityService.instance
+                    if (svc != null) {
+                        delay(260L)
+                        for (attempt in 0 until 2) {
+                            if (isFinishing || isDestroyed || isDismissing || isLassoActive || isLandscapeMode() != wantLandscape) {
+                                return@launch
+                            }
+                            var fresh: Bitmap? = null
+                            rootFrame.alpha = 0f
+                            try {
+                                delay(55L)
+                                fresh = svc.captureRawScreenshot()
+                            } finally {
+                                if (!isDismissing) rootFrame.alpha = 1f
+                            }
+                            if (fresh != null && !fresh.isRecycled && (fresh.width > fresh.height) == wantLandscape) {
+                                AssistScreenshotHolder.put(fresh)
+                                matching = fresh
+                                break
+                            }
+                            if (attempt == 0) delay(240L)
+                        }
+                    }
+                }
             }
+            val finalSrc = matching ?: return@launch
+            if (isFinishing || isDestroyed || isLandscapeMode() != wantLandscape) return@launch
             val blurred = withContext(Dispatchers.Default) {
-                buildSoftBlurredBackdrop(matching)
+                buildSoftBlurredBackdrop(finalSrc)
             }
             if (!isFinishing && !isDestroyed && isLandscapeMode() == wantLandscape) {
                 landscapeZoneBlurView.setBlurredBackdrop(blurred, isLandscape = wantLandscape)
+                syncLandscapeBackdropZone()
             } else {
                 blurred?.let { if (!it.isRecycled) it.recycle() }
             }
@@ -2307,10 +2333,11 @@ class AssistOverlayActivity : AppCompatActivity() {
         if (isLassoActive) { setLassoMode(false); return }
         hideKeyboard()
         lifecycleScope.launch {
-            var bmp = AssistScreenshotHolder.getFresh()
+            val wantLand = isLandscapeMode()
+            var bmp = AssistScreenshotHolder.getFresh()?.takeIf { !it.isRecycled && (it.width > it.height) == wantLand }
             if (bmp == null && intent.getBooleanExtra(EXTRA_FROM_SESSION, false)) {
                 delay(220L)
-                bmp = AssistScreenshotHolder.getFresh()
+                bmp = AssistScreenshotHolder.getFresh()?.takeIf { !it.isRecycled && (it.width > it.height) == wantLand }
             }
             if (bmp == null) {
                 val svc = AgentAccessibilityService.instance
@@ -2932,12 +2959,12 @@ class AssistOverlayActivity : AppCompatActivity() {
         chatsChipColorAnimator?.cancel()
         chatsChipColorAnimator = null
         if (::chatsChipLabelView.isInitialized) chatsChipLabelView.cancelAnimation()
+        if (::voiceController.isInitialized) voiceController.release()
         feedScroll.animate().cancel()
         clearPickerDotAnimators()
         backdropBlurJob?.cancel()
         backdropBlurJob = null
         if (::landscapeZoneBlurView.isInitialized) landscapeZoneBlurView.release()
-        activeChatJob?.cancel()
         activeReveal?.cancel()
         val sid = overlaySessionId
         ChatNotificationManager.clearActiveAssistSession(sid)
