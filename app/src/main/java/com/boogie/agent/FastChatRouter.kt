@@ -157,6 +157,7 @@ q: если w=1 — полный осмысленный поисковый за�
             low.contains("reasoning") ||
             low.contains("thinking") ||
             low.contains("orpheus") ||
+            low.contains("allam") ||
             low.contains("-r1") ||
             low.startsWith("o1") ||
             low.startsWith("o3") ||
@@ -327,7 +328,7 @@ q: если w=1 — полный осмысленный поисковый за�
 
         // 2. Холодный старт / резерв: берём из просканированных (или defaultModels, если провайдер ещё не сканирован)
         val preferredHints = mapOf(
-            AiProvider.GROQ to listOf("llama-3.1-8b-instant", "allam-2-7b", "openai/gpt-oss-20b", "qwen/qwen3"),
+            AiProvider.GROQ to listOf("llama-3.1-8b-instant", "openai/gpt-oss-20b", "qwen/qwen3"),
             AiProvider.GEMINI to listOf("gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-flash-latest"),
             AiProvider.MISTRAL to listOf("ministral-8b-latest", "mistral-small-latest"),
             AiProvider.OPENAI to listOf("gpt-4.1-mini", "gpt-4o-mini"),
@@ -881,7 +882,16 @@ q: если w=1 — полный осмысленный поисковый за�
                 }
                 else -> false
             }
-            val qVal = obj.optString("q", "").trim().take(160)
+            val qRaw = obj.optString("q", "").trim().take(160)
+            val qLow = qRaw.lowercase(Locale.ROOT)
+            val isMetaGarbageQ = qRaw.isNotEmpty() && (
+                qLow.startsWith("вопрос о том") ||
+                    qLow.contains("не приводит к поиску") ||
+                    qLow.contains("не требует поиска") ||
+                    qLow.contains("поиск не нужен") ||
+                    (qRaw.length > 95 && (qRaw.contains('.') || qRaw.contains(',')))
+                )
+            val qVal = if (isMetaGarbageQ) "" else qRaw
             val finalQuery = if (wVal) qVal.ifEmpty { fallbackQuery.take(160) } else ""
             ChatRoutePlan(
                 tier = tier,

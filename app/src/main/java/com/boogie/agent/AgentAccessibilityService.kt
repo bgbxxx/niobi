@@ -302,19 +302,63 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
         val raw = rootInActiveWindow
+        val rawPkg = raw?.packageName?.toString().orEmpty()
         if (raw != null) {
             val winType = raw.window?.type
             val isOverlayWin = winType == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
                 winType == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER
-            if (!isOverlayWin) return raw
+            val isOwnApp = rawPkg == packageName
+            val isSpuriousSysUi = rawPkg.contains("systemui") && isSpuriousSystemUiBar(raw)
+            if (!isOverlayWin && !isOwnApp && !isSpuriousSysUi) return raw
         }
-        val appWin = (windows ?: emptyList())
+        val appWins = (windows ?: emptyList())
             .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            .firstOrNull { w ->
-                val p = w.root?.packageName?.toString() ?: ""
-                p.isNotEmpty() && p != packageName && !RomAdapter.isLauncherPackage(p)
+            .sortedByDescending { it.layer }
+        val nonLauncher = appWins.firstOrNull { w ->
+            val p = w.root?.packageName?.toString().orEmpty()
+            p.isNotEmpty() && p != packageName && !p.contains("systemui") && !RomAdapter.isLauncherPackage(p)
+        }
+        val anyOther = nonLauncher ?: appWins.firstOrNull { w ->
+            val p = w.root?.packageName?.toString().orEmpty()
+            p.isNotEmpty() && p != packageName && !p.contains("systemui")
+        }
+        return anyOther?.root ?: raw
+    }
+
+    private fun isSpuriousSystemUiBar(root: AccessibilityNodeInfo): Boolean {
+        val dm = resources.displayMetrics
+        val h = dm.heightPixels.coerceAtLeast(1)
+        try {
+            val wr = Rect()
+            root.window?.getBoundsInScreen(wr)
+            if (wr.height() > 0 && wr.height() < (h * 0.14f).toInt()) return true
+        } catch (_: Exception) {}
+        val topBand = (h * 0.10f).toInt()
+        val botBand = (h * 0.90f).toInt()
+        val maxLeafH = (h * 0.80f).toInt()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        var visited = 0
+        val r = Rect()
+        while (q.isNotEmpty() && visited < 48) {
+            val cur = q.removeFirst()
+            visited++
+            val childCnt = cur.childCount
+            if (cur.isVisibleToUser && childCnt == 0) {
+                val hasInfo = !cur.text.isNullOrBlank() || !cur.contentDescription.isNullOrBlank() || cur.isClickable
+                if (hasInfo) {
+                    cur.getBoundsInScreen(r)
+                    if (r.width() > 0 && r.height() in 1..maxLeafH && r.centerY() in topBand..botBand) {
+                        return false
+                    }
+                }
             }
-        return appWin?.root ?: raw
+            for (i in 0 until childCnt) {
+                val ch = cur.getChild(i) ?: continue
+                if (q.size < 64) q.add(ch)
+            }
+        }
+        return true
     }
 
     private fun collectRecentsNodes(

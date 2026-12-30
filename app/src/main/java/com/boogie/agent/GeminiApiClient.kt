@@ -245,6 +245,8 @@ class GeminiApiClient(private val prefs: PrefsManager) {
     }
 
     @Volatile private var retryHttp1Once: Boolean = false
+    @Volatile private var lastFreshSocketRetryModel: String = ""
+    @Volatile private var lastFreshSocketRetryAtMs: Long = 0L
 
     private fun resolveClient(base: OkHttpClient): OkHttpClient {
         val effBase = if (System.currentTimeMillis() < sharedForceHttp1UntilMs) {
@@ -895,12 +897,24 @@ $chatStyleRule
                     if (isTlsOrStreamResetError(e)) {
                         try { client.connectionPool.evictAll() } catch (_: Exception) {}
                         try { thinkingClient.connectionPool.evictAll() } catch (_: Exception) {}
+                        try { clientHttp1.connectionPool.evictAll() } catch (_: Exception) {}
+                        try { thinkingClientHttp1.connectionPool.evictAll() } catch (_: Exception) {}
                         val switchedNow = markSharedHttp1Fallback()
+                        val nowE = System.currentTimeMillis()
+                        val canQuickFreshRetry = !switchedNow && durMs < 15_000L &&
+                            (lastFreshSocketRetryModel != model || (nowE - lastFreshSocketRetryAtMs) > 20_000L)
                         if (switchedNow) {
                             AgentState.addDetailedOnly("[API-NET] Сбой TLS/HTTP2 (${e.javaClass.simpleName}) — сброс сокетов и переход на HTTP/1.1 на 10 мин")
                             retryHttp1Once = true
                             shouldDelay = true
+                        } else if (canQuickFreshRetry) {
+                            lastFreshSocketRetryModel = model
+                            lastFreshSocketRetryAtMs = nowE
+                            AgentState.addDetailedOnly("[API-NET] Обрыв keep-alive (${e.javaClass.simpleName}) — сброс пула сокетов и повтор")
+                            retryHttp1Once = true
+                            shouldDelay = true
                         } else {
+                            AgentState.addDetailedOnly("[API-NET] Обрыв сокета (${e.javaClass.simpleName}, ${durMs}ms) — пул сокетов очищен")
                             overloadErrors++
                         }
                     } else if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) {
