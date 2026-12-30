@@ -596,6 +596,17 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean(KEY_ASSIST_CHAT_SEARCH_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_ASSIST_CHAT_SEARCH_ENABLED, value).apply()
 
+    var tinyAsrEnabled: Boolean
+        get() = prefs.getBoolean("tiny_asr_enabled", true)
+        set(value) = prefs.edit().putBoolean("tiny_asr_enabled", value).apply()
+
+    var tinyAsrLanguage: String
+        get() = prefs.getString("tiny_asr_language", "ru")?.takeIf { it == "ru" || it == "en" } ?: "ru"
+        set(value) {
+            val clean = if (value == "en") "en" else "ru"
+            prefs.edit().putString("tiny_asr_language", clean).apply()
+        }
+
     fun getAgentScenarios(): List<AgentScenario> {
         if (!prefs.contains(KEY_AGENT_SCENARIOS_JSON)) return DEFAULT_AGENT_SCENARIOS
         val raw = prefs.getString(KEY_AGENT_SCENARIOS_JSON, "[]") ?: "[]"

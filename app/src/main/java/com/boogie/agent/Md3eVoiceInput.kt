@@ -187,7 +187,7 @@ class Md3eVoiceInputController(
     private val onFallbackSystemVoice: () -> Unit,
     private val onBeforeStartRecording: (() -> Unit)? = null,
     private val onStateChanged: ((active: Boolean) -> Unit)? = null,
-    private val engine: VoiceDictationEngine = SystemSpeechDictationEngine(activity)
+    private val engine: VoiceDictationEngine = SmartVoiceDictationEngine(activity, PrefsManager(activity))
 ) {
     private enum class State { IDLE, HOLDING, LOCKED }
     private enum class DragAxis { NONE, UP, LEFT }
@@ -713,7 +713,7 @@ class Md3eVoiceInputController(
             finalizingSnapshotText = merged
             engine.stopAndFinalize()
             mainHandler.removeCallbacks(finalizeTimeoutRunnable)
-            mainHandler.postDelayed(finalizeTimeoutRunnable, 950L)
+            mainHandler.postDelayed(finalizeTimeoutRunnable, 3500L)
         } else {
             finalizingGen = -1
             mainHandler.removeCallbacks(finalizeTimeoutRunnable)

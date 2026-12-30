@@ -62,6 +62,9 @@ android {
         versionName = "$versionBase.${getShortCommitHash()}#${getBuildNumber()}"
         buildConfigField("String", "VERSION_BASE", "\"$versionBase\"")
         buildConfigField("String", "BOOTSTRAP_KEYS_ENC", "\"${encodeBootstrapKeys()}\"")
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {

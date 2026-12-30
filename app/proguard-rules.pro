@@ -10,3 +10,8 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
 -dontwarn javax.annotation.**
+
+# JNI-мост TinyASR (нельзя обфусцировать имена класса и native-методов)
+-keep class com.boogie.agent.TinyAsrNative {
+    *;
+}

@@ -421,6 +421,160 @@ class SettingsActivity : AppCompatActivity() {
         Md3eStyle.applySegmentedGroup(behaviorGroup, surfaceContainer, density)
         content.addView(behaviorGroup)
 
+        // 1.3. Голосовой ввод офлайн (TinyASR)
+        content.addView(Md3eStyle.makeSectionHeader(this, "Голосовой ввод (TinyASR)", pal))
+        val tinyAsrGroup = makeSegmentGroup()
+        val tinyAsrSwitch = Md3eSwitchRow(
+            this, pal,
+            "Локальное распознавание речи",
+            prefs.tinyAsrEnabled,
+            subtitle = "Офлайн-движок TinyASR прямо на устройстве (без отправки аудио в сеть)"
+        ).apply {
+            setOnCheckedChangeListener { _, checked -> prefs.tinyAsrEnabled = checked }
+        }
+        tinyAsrGroup.addView(tinyAsrSwitch)
+
+        val tinyAsrTile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(14))
+        }
+        val tinyAsrStatusTv = TextView(this).apply {
+            text = "Офлайн-модель en-ru-uk + Silero VAD (~34 МБ)"
+            textSize = 13f
+            setTextColor(pal.onSurfaceVariant)
+            setPadding(0, 0, 0, dp(8))
+        }
+        val tinyAsrProgress = Md3eWavyProgressView(this, pal).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(16)
+            ).apply { bottomMargin = dp(10) }
+        }
+        val tinyAsrBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tinyAsrPrimaryBtn = TextView(this).apply {
+            text = "Скачать модель (~34 МБ)"
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onPrimary)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = Md3eStyle.connectedHorizontalDrawable(pal.primary, 0, 1, density)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f)
+            Md3eStyle.applySpringPress(this, 0.96f)
+        }
+        val tinyAsrDeleteBtn = TextView(this).apply {
+            text = "Удалить"
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(pal.onErrorContainer)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = Md3eStyle.connectedHorizontalDrawable(pal.errorContainer, 1, 2, density)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f).apply {
+                marginStart = dp(3)
+            }
+            visibility = View.GONE
+            Md3eStyle.applySpringPress(this, 0.96f)
+            setOnClickListener {
+                TinyAsrManager.deleteModels(this@SettingsActivity)
+                Toast.makeText(this@SettingsActivity, "Модель TinyASR удалена", Toast.LENGTH_SHORT).show()
+            }
+        }
+        tinyAsrBtnRow.addView(tinyAsrPrimaryBtn)
+        tinyAsrBtnRow.addView(tinyAsrDeleteBtn)
+        tinyAsrTile.addView(tinyAsrStatusTv)
+        tinyAsrTile.addView(tinyAsrProgress)
+        tinyAsrTile.addView(tinyAsrBtnRow)
+        tinyAsrGroup.addView(tinyAsrTile)
+        Md3eStyle.applySegmentedGroup(tinyAsrGroup, surfaceContainer, density)
+        content.addView(tinyAsrGroup)
+
+        val tinyAsrLangGroup = Md3eConnectedGroup(this, pal, fillWidth = true, buttonHeightDp = 40, textSizeSp = 12.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6); bottomMargin = dp(4) }
+            setItems(
+                listOf(
+                    Md3eConnectedGroup.SegmentItem("ru", "Русский (ru)"),
+                    Md3eConnectedGroup.SegmentItem("en", "English (en)")
+                ),
+                initialSelectedId = prefs.tinyAsrLanguage
+            )
+            onItemSelected = { id, _ -> prefs.tinyAsrLanguage = id }
+        }
+        content.addView(tinyAsrLangGroup)
+
+        fun renderTinyAsrState(st: TinyAsrManager.DownloadState) {
+            val nativeOk = TinyAsrNative.isLibraryLoaded
+            val downloaded = TinyAsrManager.isModelDownloaded(this@SettingsActivity)
+            val sizeStr = TinyAsrManager.formatMb(TinyAsrManager.getInstalledSizeBytes(this@SettingsActivity))
+            when (st) {
+                is TinyAsrManager.DownloadState.Downloading -> {
+                    tinyAsrProgress.visibility = View.VISIBLE
+                    tinyAsrProgress.isIndeterminate = st.percent <= 0 || st.percent >= 100
+                    tinyAsrProgress.progress = st.percent.coerceIn(0, 100)
+                    tinyAsrStatusTv.text = st.detail
+                    tinyAsrStatusTv.setTextColor(pal.primary)
+                    tinyAsrDeleteBtn.visibility = View.GONE
+                    tinyAsrPrimaryBtn.text = "Отмена"
+                    tinyAsrPrimaryBtn.setTextColor(pal.onSecondaryContainer)
+                    tinyAsrPrimaryBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.secondaryContainer, 0, 1, density)
+                    tinyAsrPrimaryBtn.setOnClickListener { TinyAsrManager.cancelDownload() }
+                }
+                is TinyAsrManager.DownloadState.Error -> {
+                    tinyAsrProgress.visibility = View.GONE
+                    tinyAsrStatusTv.text = "Ошибка загрузки: ${st.message}"
+                    tinyAsrStatusTv.setTextColor(pal.onErrorContainer)
+                    tinyAsrDeleteBtn.visibility = if (downloaded) View.VISIBLE else View.GONE
+                    tinyAsrPrimaryBtn.text = "Повторить загрузку"
+                    tinyAsrPrimaryBtn.setTextColor(pal.onPrimary)
+                    tinyAsrPrimaryBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.primary, 0, if (downloaded) 2 else 1, density)
+                    tinyAsrPrimaryBtn.setOnClickListener { TinyAsrManager.startDownload(this@SettingsActivity) }
+                }
+                is TinyAsrManager.DownloadState.Idle -> {
+                    tinyAsrProgress.visibility = View.GONE
+                    if (!nativeOk) {
+                        tinyAsrStatusTv.text = "Нативный модуль arm64-v8a недоступен — работает системный распознаватель"
+                        tinyAsrStatusTv.setTextColor(pal.onSurfaceVariant)
+                        tinyAsrDeleteBtn.visibility = if (downloaded) View.VISIBLE else View.GONE
+                        tinyAsrPrimaryBtn.text = if (downloaded) "Перекачать (~34 МБ)" else "Скачать модель (~34 МБ)"
+                        tinyAsrPrimaryBtn.setTextColor(pal.onSecondaryContainer)
+                        tinyAsrPrimaryBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.secondaryContainer, 0, if (downloaded) 2 else 1, density)
+                        tinyAsrPrimaryBtn.setOnClickListener { TinyAsrManager.startDownload(this@SettingsActivity) }
+                    } else if (downloaded) {
+                        tinyAsrStatusTv.text = "Готово офлайн: en-ru-uk + Silero VAD ($sizeStr на диске)"
+                        tinyAsrStatusTv.setTextColor(pal.primary)
+                        tinyAsrDeleteBtn.visibility = View.VISIBLE
+                        tinyAsrPrimaryBtn.text = "Обновить"
+                        tinyAsrPrimaryBtn.setTextColor(pal.onSecondaryContainer)
+                        tinyAsrPrimaryBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.secondaryContainer, 0, 2, density)
+                        tinyAsrPrimaryBtn.setOnClickListener { TinyAsrManager.startDownload(this@SettingsActivity) }
+                    } else {
+                        tinyAsrStatusTv.text = "Офлайн-модель en-ru-uk + Silero VAD (~34 МБ). Без неё работает системный распознаватель."
+                        tinyAsrStatusTv.setTextColor(pal.onSurfaceVariant)
+                        tinyAsrDeleteBtn.visibility = View.GONE
+                        tinyAsrPrimaryBtn.text = "Скачать модель (~34 МБ)"
+                        tinyAsrPrimaryBtn.setTextColor(pal.onPrimary)
+                        tinyAsrPrimaryBtn.background = Md3eStyle.connectedHorizontalDrawable(pal.primary, 0, 1, density)
+                        tinyAsrPrimaryBtn.setOnClickListener { TinyAsrManager.startDownload(this@SettingsActivity) }
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            TinyAsrManager.downloadState.collect { st ->
+                renderTinyAsrState(st)
+            }
+        }
+
         // 1.5. Оформление и эффекты (отдельный экран без повторов)
         content.addView(Md3eStyle.makeSectionHeader(this, "Оформление и эффекты", pal))
         val appearanceGroup = makeSegmentGroup()

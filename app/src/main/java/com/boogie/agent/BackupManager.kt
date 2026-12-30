@@ -146,6 +146,8 @@ object BackupManager {
                 put("themePresetId", prefs.themePresetId)
                 put("amoledBlackBg", prefs.amoledBlackBg)
                 put("assistLandscapePosition", prefs.assistLandscapePosition)
+                put("tinyAsrEnabled", prefs.tinyAsrEnabled)
+                put("tinyAsrLanguage", prefs.tinyAsrLanguage)
                 put("assistCometEnabled", prefs.assistCometEnabled)
                 put("assistCometClockwise", prefs.assistCometClockwise)
                 put("assistCometSpeedMode", prefs.assistCometSpeedMode)
@@ -610,6 +612,13 @@ object BackupManager {
                 val alp = s.optString("assistLandscapePosition", "").trim()
                 if (alp == "left" || alp == "center" || alp == "right") {
                     prefs.assistLandscapePosition = alp
+                }
+                if (s.has("tinyAsrEnabled")) {
+                    prefs.tinyAsrEnabled = s.optBoolean("tinyAsrEnabled", true)
+                }
+                val tal = s.optString("tinyAsrLanguage", "").trim()
+                if (tal == "ru" || tal == "en") {
+                    prefs.tinyAsrLanguage = tal
                 }
                 if (s.has("assistCometEnabled")) {
                     prefs.assistCometEnabled = s.optBoolean("assistCometEnabled", prefs.assistCometEnabled)
